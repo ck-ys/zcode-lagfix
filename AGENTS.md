@@ -143,7 +143,7 @@ ZCode app.asar 入口尾部
 
 - 17 个既有挂点都在。时间线消息层 `[data-v4-timeline-message-layer="true"]` 仍存在，但包内 7 处 `maskImage` 写入都在别的组件上，`syncMessageLayerMask` 已不存在——上面 v0.3.1 的「`handleScroll` 每次滚动都会调用 `syncMessageLayerMask`」在新宿主上不再成立。遮罩项靠运行时读计算样式自检，不按版本号判断。
 - 左栏按 `updatedAt` 排序，行高估计 32px，内层 `overflowAnchor:none`；虚拟列表因滚动换掉的条目不会同时出现在两次采集里。
-- LoAF 的 `PerformanceScriptTiming.sourceURL` 在 4.1.2 实机上 100% 为空；`//# sourceURL=` 是否被 `executeJavaScript` 的脚本套上需实机确认，未套时只靠 `sourceFunctionName`（样本 `fn`）区分，发布说明如实写明。
+- LoAF 的 `PerformanceScriptTiming.sourceURL` 对宿主脚本在 4.1.2 实机上 100% 为空；注入脚本例外：2026-12-03 实测`//# sourceURL=lagfix-observe.js` 被 `executeJavaScript` 带上（长帧来源 `src` 出现该文件名），插件自身回调可不靠 `fn` 区分。
 
 ZCode 大版本改版后，先跑 `/lagfix report` 判断是注入丢失还是选择器不匹配；不要靠猜。
 
