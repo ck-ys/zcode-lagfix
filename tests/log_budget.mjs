@@ -1,6 +1,8 @@
 // 主进程日志预算回归测试：用 vm + 假 fs 加载真实的 lagfix-main.cjs，
-// 验证「超过上限自动删最旧」「不删今天活动文件」「非白名单文件不碰」
+// 验证「超过预算自动删最旧」「不删今天活动文件」「非白名单文件不碰」
 // 「14 天过期清理」「无权限时跳过继续删」「删除失败日志去重」。
+// v0.4.6 追加：观测日志轮转为下一个空闲序号且不覆盖旧归档、序号排满时停止轮转、
+// 预算清理按最旧删除多代归档、注入代码带源码地址与宿主版本。
 // 不写磁盘、不需要 Electron。
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -32,10 +34,18 @@ function todayName() {
 
 // files: [{name, mb, ageMs, symlink?, dir?}]；deny: 删除会抛错的文件名集合
 // opts.root: DATA_DIR 自身的属性 { symlink?, dir? }，默认普通目录
+// opts.observeSrc: 假的观测器源码（给了才会真的走注入）
+// opts.app.hostVersion: 宿主版本；"throw" 表示 getVersion 抛错，"none" 表示没有 getVersion
 function createInstance(files, deny, opts) {
   const root = Object.assign({ symlink: false, dir: true }, (opts && opts.root) || {});
+  const appOpts = Object.assign({ hostVersion: "4.1.2" }, (opts && opts.app) || {});
+  const observeSrc = (opts && opts.observeSrc) || null;
   const rootPath = "C:/temp/fake-lagfix-runtime";
   const isRoot = (p) => String(p).replace(/\\/g, "/").toLowerCase() === rootPath.toLowerCase();
+  const base = (p) => path.basename(String(p));
+  const isObserveJs = (p) => base(p) === "lagfix-observe.js";
+  // 真实 fs 的「文件不存在」带 code === "ENOENT"；轮转靠它判断序号是否空闲。
+  const enoent = (p) => Object.assign(new Error("ENOENT " + p + ", no such file"), { code: "ENOENT" });
   const rootStat = () => ({
     size: 0,
     mtimeMs: Date.now(),
@@ -54,28 +64,37 @@ function createInstance(files, deny, opts) {
     });
   }
   let lstatHook = null;
+  const lstatErrors = new Map();      // 文件名 → lstat 抛出的错误（模拟权限不足等）
   const unlinked = [];
   const renamed = [];
+  const overwritten = [];             // rename 时目标已存在（= 覆盖了旧文件）的文件名
   const logs = [];
   const appended = [];
   const settingsWrites = [];
+  const codes = [];                   // 注入/采集时传给 executeJavaScript 的代码
+  const appHandlers = {};
   let pumpCb = null;
 
-  const base = (p) => path.basename(String(p));
   const fsStub = {
     mkdirSync() {},
     readdirSync() { return Array.from(map.keys()); },
     statSync(p) {
       if (isRoot(p)) return rootStat();
+      if (isObserveJs(p)) {
+        if (observeSrc === null) throw enoent(p);
+        return { size: observeSrc.length, mtimeMs: 1234, isFile: () => true };
+      }
       const f = map.get(base(p));
-      if (!f) throw new Error("ENOENT " + p);
+      if (!f) throw enoent(p);
       return { size: f.size, mtimeMs: f.mtimeMs, isFile: () => !f.dir };
     },
     // 清理逻辑用 lstat + isFile/isSymbolicLink 做最后一道闸：符号链接、目录必须跳过。
     lstatSync(p) {
       if (isRoot(p)) return rootStat();
-      const f = map.get(base(p));
-      if (!f) throw new Error("ENOENT " + p);
+      const n = base(p);
+      if (lstatErrors.has(n)) throw lstatErrors.get(n);
+      const f = map.get(n);
+      if (!f) throw enoent(p);
       if (lstatHook) lstatHook(f);
       return {
         size: f.size,
@@ -84,11 +103,19 @@ function createInstance(files, deny, opts) {
         isSymbolicLink: () => !!f.symlink,
       };
     },
-    readFileSync() { throw new Error("not needed"); },
+    readFileSync(p, enc) {
+      if (isObserveJs(p)) {
+        if (observeSrc === null) throw enoent(p);
+        return observeSrc;
+      }
+      throw new Error("not needed: " + base(p));
+    },
     renameSync(from, to) {
       const a = base(from), b = base(to);
       const f = map.get(a);
-      if (!f) throw new Error("ENOENT " + from);
+      if (!f) throw enoent(from);
+      // 真实 rename 会替换已存在的目标；这里记下来，用例据此断言「没有覆盖任何归档」。
+      if (map.has(b)) overwritten.push(b);
       map.delete(a);
       map.set(b, f);
       renamed.push([a, b]);
@@ -96,7 +123,7 @@ function createInstance(files, deny, opts) {
     unlinkSync(p) {
       const n = base(p);
       if (deny && deny.has(n)) throw new Error("EPERM " + p);
-      if (!map.delete(n)) throw new Error("ENOENT " + p);
+      if (!map.delete(n)) throw enoent(p);
       unlinked.push(n);
     },
     writeFileSync(p, text) { settingsWrites.push([base(p), String(text)]); },
@@ -112,7 +139,7 @@ function createInstance(files, deny, opts) {
       },
       stat(p) {
         const f = map.get(base(p));
-        return f ? Promise.resolve({ size: f.size }) : Promise.reject(new Error("ENOENT"));
+        return f ? Promise.resolve({ size: f.size }) : Promise.reject(enoent(p));
       },
       rename(from, to) { fsStub.renameSync(from, to); return Promise.resolve(); },
     },
@@ -123,15 +150,27 @@ function createInstance(files, deny, opts) {
     id: 3,
     isDestroyed: () => false,
     getType: () => "window",
+    isLoadingMainFrame: () => false,
+    on() {},
     executeJavaScript(code) {
+      codes.push(code);
       if (code.includes("__lagfixCollect")) {
         return Promise.resolve(JSON.stringify(instance.payload));
       }
       return Promise.resolve();
     },
   };
+  const getVersion = appOpts.hostVersion === "none" ? undefined : () => {
+    if (appOpts.hostVersion === "throw") throw new Error("version unavailable");
+    return appOpts.hostVersion;
+  };
   const electronStub = {
-    app: { on() {}, relaunch() {}, quit() {} },
+    app: {
+      on(ev, fn) { appHandlers[ev] = fn; },
+      relaunch() {},
+      quit() {},
+      getVersion,
+    },
     BrowserWindow: { getAllWindows: () => [{ webContents: wc }] },
     webContents: { getAllWebContents: () => [] },
   };
@@ -167,8 +206,12 @@ function createInstance(files, deny, opts) {
       pumpCb();
     },
     files: map,
-    unlinked, renamed, logs, appended, settingsWrites,
+    unlinked, renamed, overwritten, logs, appended, settingsWrites, codes, wc,
+    appHandlers,
+    // 模拟宿主事件（如 web-contents-created），走真实的挂载 → 注入链路
+    emitApp(ev, ...args) { if (appHandlers[ev]) appHandlers[ev](...args); },
     setLstatHook(fn) { lstatHook = fn; },
+    setLstatError(name, err) { lstatErrors.set(name, err); },
     totalBytes() {
       let t = 0;
       for (const [, f] of map) t += f.size;
@@ -430,6 +473,178 @@ const old = 3 * 86400000;              // 3 天前
     check("默认 50MB：60MB 只删到 <=50MB（删最旧 30MB）",
       inst.unlinked.length === 1 && inst.unlinked[0] === "observe-20261001.jsonl",
       JSON.stringify(inst.unlinked));
+  }
+
+  console.log("-- v0.4.6 观测日志轮转：改成下一个空闲序号，不覆盖旧归档 --");
+  {
+    const today = todayName();
+    const inst = createInstance([{ name: today, mb: 6, ageMs: 1000 }]);
+    inst.collect({ collectSec: 5, logMaxMB: 50 });
+    await wait(20);
+    check("v0.4.6 第一次轮转：改成 .1", JSON.stringify(inst.renamed) === JSON.stringify([[today, today + ".1"]]),
+      JSON.stringify(inst.renamed));
+    inst.files.get(today).size = 6 * MB;       // 当前文件再次超过 5MB
+    inst.collect({ collectSec: 5, logMaxMB: 50 });
+    await wait(20);
+    check("v0.4.6 第二次轮转：改成 .2，.1 原样保留",
+      JSON.stringify(inst.renamed) === JSON.stringify([[today, today + ".1"], [today, today + ".2"]])
+        && inst.files.has(today + ".1") && inst.files.get(today + ".1").size === 6 * MB
+        && inst.files.get(today + ".2").size === 6 * MB && inst.overwritten.length === 0,
+      JSON.stringify({ renamed: inst.renamed, overwritten: inst.overwritten }));
+    // .3 是悬空符号链接、.4 读不到（权限）：都算占用，跳到 .5；绝不隔着链接改名。
+    inst.files.set(today + ".3", { name: today + ".3", size: 0, mtimeMs: Date.now(), symlink: true, dir: false });
+    inst.setLstatError(today + ".4", Object.assign(new Error("EPERM"), { code: "EPERM" }));
+    inst.files.get(today).size = 6 * MB;
+    inst.collect({ collectSec: 5, logMaxMB: 50 });
+    await wait(20);
+    check("v0.4.6 悬空符号链接与读不到的序号都算占用：跳到 .5",
+      inst.renamed.length === 3 && inst.renamed[2][1] === today + ".5"
+        && inst.files.has(today + ".3") && !inst.files.has(today + ".4") && inst.overwritten.length === 0,
+      JSON.stringify({ renamed: inst.renamed, names: Array.from(inst.files.keys()) }));
+    check("v0.4.6 .1 与 .2 都还在，内容没被覆盖",
+      inst.files.get(today + ".1").size === 6 * MB && inst.files.get(today + ".2").size === 6 * MB);
+  }
+
+  console.log("-- v0.4.6 序号排满：不再轮转，继续写当前文件，只告警一次 --");
+  {
+    const today = todayName();
+    const inst = createInstance([{ name: today, mb: 6, ageMs: 1000 }]);
+    for (let i = 1; i <= 999; i++) {
+      inst.files.set(today + "." + i, { name: today + "." + i, size: 1024, mtimeMs: Date.now() - i, symlink: false, dir: false });
+    }
+    inst.collect({ collectSec: 5, logMaxMB: 1000 });
+    await wait(20);
+    const lineLen = inst.appended.filter(([n]) => n === today).map(([, t]) => t.length)
+      .reduce((a, b) => a + b, 0);
+    check("v0.4.6 .1–.999 都被占用时不改名", inst.renamed.length === 0 && inst.overwritten.length === 0,
+      JSON.stringify(inst.renamed));
+    check("v0.4.6 样本继续写进当前文件", inst.files.get(today).size === 6 * MB + lineLen && lineLen > 0,
+      `size=${inst.files.get(today).size} lineLen=${lineLen}`);
+    check("v0.4.6 已有的归档一个都没被覆盖",
+      Array.from({ length: 999 }, (_, k) => k + 1).every((i) => inst.files.get(today + "." + i).size === 1024));
+    check("v0.4.6 写了一条「序号已排满」的运行日志",
+      inst.logs.filter((l) => /日志归档序号已排满/.test(l)).length === 1, inst.logs.join(" | "));
+    inst.collect({ collectSec: 5, logMaxMB: 1000 });
+    await wait(20);
+    check("v0.4.6 同一个文件再次超限时不重复告警",
+      inst.logs.filter((l) => /日志归档序号已排满/.test(l)).length === 1 && inst.renamed.length === 0,
+      inst.logs.join(" | "));
+  }
+
+  console.log("-- v0.4.6 预算清理与 14 天清理：多代归档按最旧删除，当前文件不删 --");
+  {
+    const today = todayName();
+    const inst = createInstance([
+      { name: today, mb: 5, ageMs: 1000 },
+      { name: today + ".1", mb: 6, ageMs: 11 * 60 * 1000 },
+      { name: today + ".2", mb: 6, ageMs: 12 * 60 * 1000 },
+    ]);
+    inst.collect({ collectSec: 5, logMaxMB: 10 });
+    await wait(20);
+    check("v0.4.6 归档合计 12MB 超 10MB：只删最旧的 .2，回到预算内就停",
+      JSON.stringify(inst.unlinked) === JSON.stringify([today + ".2"])
+        && inst.files.has(today + ".1") && inst.files.has(today),
+      JSON.stringify(inst.unlinked));
+    const tight = createInstance([
+      { name: today, mb: 5, ageMs: 1000 },
+      { name: today + ".1", mb: 6, ageMs: 11 * 60 * 1000 },
+      { name: today + ".2", mb: 6, ageMs: 12 * 60 * 1000 },
+    ]);
+    tight.collect({ collectSec: 5, logMaxMB: 5 });
+    await wait(20);
+    check("v0.4.6 上限 5MB：.2、.1 依次删除，今天的当前文件始终保留",
+      JSON.stringify(tight.unlinked) === JSON.stringify([today + ".2", today + ".1"]) && tight.files.has(today),
+      JSON.stringify(tight.unlinked));
+    const fresh = createInstance([
+      { name: today, mb: 5, ageMs: 1000 },
+      { name: today + ".1", mb: 6, ageMs: 60 * 1000 },     // 刚轮转不到 10 分钟
+      { name: today + ".2", mb: 6, ageMs: 12 * 60 * 1000 },
+    ]);
+    fresh.collect({ collectSec: 5, logMaxMB: 5 });
+    await wait(20);
+    check("v0.4.6 刚轮转不足 10 分钟的归档仍然不删",
+      JSON.stringify(fresh.unlinked) === JSON.stringify([today + ".2"]) && fresh.files.has(today + ".1"),
+      JSON.stringify(fresh.unlinked));
+  }
+  {
+    // 序号位数不同：.10 按字符串会排在 .2 前面；清理按修改时间，不按文件名。
+    const inst = createInstance([
+      { name: "observe-20261101.jsonl.10", mb: 12, ageMs: old - 1000 },   // 更新，但文件名排在前面
+      { name: "observe-20261101.jsonl.2", mb: 12, ageMs: old },
+    ]);
+    inst.collect({ collectSec: 5, logMaxMB: 15 });
+    await wait(20);
+    check("v0.4.6 .2 比 .10 更旧时先删 .2（按时间不按文件名）",
+      JSON.stringify(inst.unlinked) === JSON.stringify(["observe-20261101.jsonl.2"])
+        && inst.files.has("observe-20261101.jsonl.10"),
+      JSON.stringify(inst.unlinked));
+  }
+  {
+    const inst = createInstance([
+      { name: "observe-20260101.jsonl.3", mb: 1, ageMs: 20 * 86400000 },
+      { name: "observe-20261110.jsonl.7", mb: 1, ageMs: 2 * 86400000 },
+      { name: "observe-20261111.jsonl.bak", mb: 1, ageMs: 20 * 86400000 },      // 后缀不是数字：不认，不动
+    ]);
+    await wait(20);   // start() 里的 sweepOldLogs(14)
+    check("v0.4.6 14 天清理：过期归档删除，近期归档与不合规名字保留",
+      !inst.files.has("observe-20260101.jsonl.3") && inst.files.has("observe-20261110.jsonl.7")
+        && inst.files.has("observe-20261111.jsonl.bak"),
+      JSON.stringify(Array.from(inst.files.keys())));
+  }
+
+  console.log("-- v0.4.6 注入：源码地址与宿主版本 --");
+  const OBS_SRC = "var __lagfixSmokeObserveSource = 1;\n";
+  const injectedCode = (inst) => inst.codes.find((c) => c.includes("__lagfixSmokeObserveSource")) || "";
+  {
+    const inst = createInstance([], null, { observeSrc: OBS_SRC });
+    inst.emitApp("web-contents-created", {}, inst.wc);
+    await wait(5);
+    const code = injectedCode(inst);
+    check("v0.4.6 窗口创建后真的注入了观测器源码", code.includes(OBS_SRC));
+    check("v0.4.6 注入代码以源码地址行结尾（前面是换行）",
+      code.endsWith("\n//# sourceURL=lagfix-observe.js\n"), JSON.stringify(code.slice(-40)));
+    check("v0.4.6 前置片段依次写运行目录与宿主版本",
+      /^window\.__lagfixDataDir="[^"]*";window\.__lagfixHost="4\.1\.2";\n/.test(code),
+      JSON.stringify(code.slice(0, 120)));
+    const preludeEnd = code.indexOf("\n") + 1;
+    check("v0.4.6 前置片段之后紧跟观测器源码，且只出现一次",
+      code.indexOf(OBS_SRC) === preludeEnd && code.split(OBS_SRC).length === 2);
+    check("v0.4.6 源码地址只拼在末尾，观测器源码里没有第二个",
+      code.split("//# sourceURL=lagfix-observe.js").length === 2);
+    check("v0.4.6 启动日志带宿主版本",
+      inst.logs.some((l) => /v0\.4\.6 加载器已启动（宿主 4\.1\.2；/.test(l)), inst.logs.join(" | "));
+    // 注入只认窗口类型；别的类型不注入。
+    check("v0.4.6 同一个窗口只注入一次（重复事件不重复注入）",
+      (inst.emitApp("web-contents-created", {}, inst.wc), inst.codes.filter((c) => c.includes(OBS_SRC)).length === 1));
+  }
+  {
+    for (const [label, hostVersion, expected] of [
+      ["getVersion 抛错", "throw", "null"],
+      ["没有 getVersion", "none", "null"],
+      ["版本不是字符串", 41230, "null"],
+      ["版本是空串", "", "null"],
+    ]) {
+      const inst = createInstance([], null, { observeSrc: OBS_SRC, app: { hostVersion } });
+      inst.emitApp("web-contents-created", {}, inst.wc);
+      await wait(5);
+      const code = injectedCode(inst);
+      check(`v0.4.6 ${label}：宿主版本写 ${expected}，注入照常进行`,
+        code.includes(OBS_SRC) && code.startsWith('window.__lagfixDataDir=')
+          && code.includes(`window.__lagfixHost=${expected};\n`)
+          && code.endsWith("\n//# sourceURL=lagfix-observe.js\n"),
+        JSON.stringify(code.slice(0, 120)));
+    }
+    const long = createInstance([], null, { observeSrc: OBS_SRC, app: { hostVersion: "4.1.2-" + "x".repeat(80) } });
+    long.emitApp("web-contents-created", {}, long.wc);
+    await wait(5);
+    check("v0.4.6 宿主版本最多 32 个字符",
+      injectedCode(long).includes(`window.__lagfixHost=${JSON.stringify(("4.1.2-" + "x".repeat(80)).slice(0, 32))};\n`));
+    const broken = createInstance([], null, { observeSrc: "var {{{ this is not javascript" });
+    broken.emitApp("web-contents-created", {}, broken.wc);
+    await wait(5);
+    check("v0.4.6 语法预检不过的源码绝不注入",
+      broken.codes.every((c) => !c.includes("this is not javascript")),
+      JSON.stringify(broken.codes.map((c) => c.slice(0, 40))));
   }
 
   console.log(`== 结果： ${fail ? "FAIL(" + fail + ")" : "PASS"} (${pass} passed) ==`);
