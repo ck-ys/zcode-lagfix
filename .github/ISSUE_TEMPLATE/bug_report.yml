@@ -110,7 +110,7 @@ body:
       label: 日志附件
       description: 创建 issue 后，把日志文件直接拖进下方评论框；文件太大时贴相关时间段即可
       options:
-        - label: 我会附上 ~/.zcode/zcode-lagfix/main.log 和最近一个 observe-YYYYMMDD.jsonl（或说明为什么无法提供）
+        - label: 我会附上 ~/.zcode/zcode-lagfix/main.log 和最近两三个 observe-YYYYMMDD.jsonl（含 .1、.2 等归档；或说明为什么无法提供）
           required: true
         - label: 我已检查日志与截图，确认不含凭据、token、内部服务地址或不想公开的内容
           required: true
