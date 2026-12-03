@@ -91,6 +91,9 @@ ZCode app.asar 入口尾部
 - **补页明细**：`loadOlderDetail` 是 observer 内存里的 10 条环形窗口，只记 `t/ms/ok/rowsBefore/rowsAfter/trigger`；`rows*` 只读 `rows.window.length`。只包装主 store **实例**，不碰共享原型；暂停期间不累计；明细未变化时样本发 `[]`，报告端向前找最近一次非空。
 - **检查更新**：渲染端只置内存标记 `updateCheckRequested`，随一个样本回传；主进程请求 GitHub Releases 后注入 `window.__lagfixUpdate`，不落盘、不带 token。
 - **角标位置**：每秒按 composer 的 `getBoundingClientRect()` 同步，不写进 React 树；宿主重渲染不会清掉。同时避让 dock 内横幅与 body 级 Radix 浮层（`[data-slot="hover-card-content"]` 等），上方无余量时隐藏。
+- **遮罩自检（v0.4.6）**：`maskState`（−1 未判断 / 0 无 / 1 有）只在 observer 内存，不写 `localStorage`。时间线滚动事件或面板重建触发时，从未判断 / 判断不出且距上次判断 ≥1s / 上次判断的消息层已不在文档 / 已得出结果且距上次判断 ≥60s 才排一个 rAF（同一时刻最多一个在途），在 rAF 里读 `[data-v4-timeline-message-layer="true"]` 计算样式的 `maskImage`（回落 `webkitMaskImage`）。只有 `1` 才按 v0.3.1 原逻辑写 `data-lagfix-scroll="1"` 并挂 180ms 定时器；`0` / −1 走 inactive 分支。不按宿主版本号判断。`maskWanted()` 要求观测开启：暂停观测时摘属性、清定时器、取消在途 rAF、判断结果作废，暂停期间面板重建不排自检，恢复后下一次滚动重新判断。
+- **归因新字段（v0.4.6，只读）**：`self`（插件自身回调经 `lafSetTimeout` / `lafSetInterval` 包装，同步耗时 ≥16ms 记 `t/ms/fn`，环 10；经 `lafSetTimeout` / `lafSetInterval` 调度的插件回调一律用具名函数表达式，新增回调也必须具名，新名字不能与文件里已有标识符重名）、`jump`（相邻两次时间线 `scroll` 的 `scrollTop` 相差 ≥120px 且前 200ms 无输入 → `follow`→`loadOlder`→`bottom`→`other`，环 10；基线按滚动容器各记一份（WeakMap），分屏互不干扰）、`nav`（每次采集一次 `[data-task-item-key]` 顺序数组 + 左栏滚动容器 `scrollTop`；`moved` 是两次共有条目里相对顺序变了的最少条数，即最长不下降子序列之外的条数；明细不含 key）、`storm`（最近 10s 的 ≥100ms 长帧时间戳环，≥6 进 / <3 出，只复用 LoAF 回调）。周期计数每周期清零、环不清；明细未变化发 `[]`，环空省略 `detail`。四个输入监听（`wheel/touchstart/pointerdown/keydown`，`document` 上 passive + capture）只在内存记时间戳。
+- **宿主版本**：主进程 `app.getVersion()` → 注入前置片段 `window.__lagfixHost` → 样本 `host`；读失败为 `null`，不影响注入。注入代码 = 前置片段（`__lagfixDataDir`、`__lagfixHost`）+ 观测器源码 + `\n//# sourceURL=lagfix-observe.js\n`（观测器文件本身不加）。
 
 所有包装必须满足：
 
@@ -120,6 +123,9 @@ ZCode app.asar 入口尾部
 | 正在生成的回合（O4 排除标记） | `[data-v4-running-live-tail="true"]`（CV 选择器用 `:not()` 排除） |
 | 内置浏览器标签页 | `[data-browser-use-tab-id]`，`aria-hidden="true"` 表示未选中；未选中的 tab 仍 `forceMount` 并保留 guest |
 | 内置浏览器 guest | browser-use 选中 tab：`[data-browser-use-tab-id]:not([aria-hidden="true"]) webview`；人类浏览器选中 tab：`[data-side-pane-content-slot] [data-slot="tabs-content"][data-state="active"] webview[data-testid="browser-webview"]`。裸 `<webview>` 不能证明是浏览器（插件 UI、奖励页、预览也是 webview） |
+| 时间线跟随状态 | 与滚动容器同一元素上的 `data-following="true"/"false"`（v0.4.6 `jump` 的 `follow` 类读它） |
+| 左栏会话条目 | `[data-task-item-key]`（分组视图同时带 `data-grouped-task-key`）；滚动容器 = 从第一个条目向上找第一个计算样式 `overflow-y` 为 `auto/scroll` 的祖先（与宿主虚拟列表同算法），不写死层级 |
+| 宿主版本 | 主进程 `app.getVersion()`，字符串截 32；读不到为 `null` |
 
 已知宿主事实（v0.3.1 相关）：
 
@@ -132,6 +138,12 @@ ZCode app.asar 入口尾部
 - 多会话场景下，隐藏 pane 可能仍挂载或已被卸载；`[data-session-id]` 是唯一可靠的分桶键；宿主未分配会话 id 时写 `"draft"`（`sessionId ?? "draft"`），过渡态也可能是空字符串，两者都按占位 sid 处理。`data-projection-seq` 在隐藏 pane 上不一定继续变化，`frames=0` 只代表“没观察到提交”，不代表“不耗资源”。
 - v0.3.3 相关：桌面侧栏外框常驻挂载，`isVisible` 只改 `aria-hidden` 与几何；`useAnimatedResizablePanel` 只在显式展开/收起时给外层 `[data-panel]` 加 `transition-[flex-grow] duration-200 ease-out`，`transitionend`/240ms 后移除；拖拽改宽不加。移动端 overlay 不写 `data-workspace-side-frame`，按 `detected=false` 处理。
 - `AnimatedSidePanePanel` 的预览内容在 220ms resize settle 后才挂载；`ConversationTimeline` 的 ResizeObserver 会在面板动画期间每帧调用 `syncMessageLayerMask`。这两段是宿主行为，插件只临时停过渡/遮罩，不改布局。
+
+已知宿主事实（4.0.0 / 4.1.2 相关，安装版 `app.asar` 的 `styles-CcuRr74i.js`，2026-12-03 核对）：
+
+- 17 个既有挂点都在。时间线消息层 `[data-v4-timeline-message-layer="true"]` 仍存在，但包内 7 处 `maskImage` 写入都在别的组件上，`syncMessageLayerMask` 已不存在——上面 v0.3.1 的「`handleScroll` 每次滚动都会调用 `syncMessageLayerMask`」在新宿主上不再成立。遮罩项靠运行时读计算样式自检，不按版本号判断。
+- 左栏按 `updatedAt` 排序，行高估计 32px，内层 `overflowAnchor:none`；虚拟列表因滚动换掉的条目不会同时出现在两次采集里。
+- LoAF 的 `PerformanceScriptTiming.sourceURL` 对宿主脚本在 4.1.2 实机上 100% 为空；注入脚本例外：2026-12-03 实测`//# sourceURL=lagfix-observe.js` 被 `executeJavaScript` 带上（长帧来源 `src` 出现该文件名），插件自身回调可不靠 `fn` 区分。
 
 ZCode 大版本改版后，先跑 `/lagfix report` 判断是注入丢失还是选择器不匹配；不要靠猜。
 
@@ -287,6 +299,21 @@ v0.4.5 已拍板范围（推荐 A：浏览器面板与回前台归因，只读�
 - 明确不做：不做回前台保护 v2、切换瞬间微批、浏览器打开期更强节流；不改任何缓解项默认值/行为；不进入 `<webview>` guest、不执行 guest JS、不打开 CDP；不读 `db.sqlite`，不读会话正文，不联网上报；不折叠/隐藏内容，不改消息、会话、工具结果。
 - 行为规格见 `docs/specs/v0.4.5-browser-pane-attribution.md`；拍板页见 `docs/decisions/v0.4.5-browser-pane-attribution.html`；发布说明见 `docs/releases/v0.4.5.md`。
 
+v0.4.6 已拍板范围（推荐 A：宿主 4.1.2 适配与归因可信化，含 5.7 左栏只读观测与 5.8 风暴期节流实验）：
+
+- 5.1 遮罩项自检停用（不加开关）：`maskOffOnScroll` 开启时，时间线滚动事件或面板重建触发一个 rAF（从未判断 / 判断不出且距上次判断 ≥1s / 上次判断的消息层已不在文档 / 已得出结果且距上次判断 ≥60s 才排，同一时刻最多一个在途；判断不出不能锁满 60 秒，否则旧宿主上会静默失效一分钟），在 rAF 里读消息层计算样式的 `maskImage`（回落 `webkitMaskImage`）；`none` 或空 = 「无」，取不到元素回到未判断。只有「有」才按 v0.3.1 原逻辑写 `data-lagfix-scroll="1"` 并挂 180ms 定时器；「无 / 未判断」走 inactive 分支。4.1.2 上滚动全程不出现 `data-lagfix-scroll`；结果只在内存，面板说明文字随之切换。暂停观测同样收起（摘属性、清定时器、取消在途自检），恢复后下一次滚动重新判断。
+- 5.2 归因可信化（只读）：长帧明细每条新增 `fn`（最贵脚本 `sourceFunctionName`，截 64）、`type`（`invokerType`，截 24）、`preMs`、`renderMs`（`styleAndLayoutStart` 缺失 / ≤0 / 晚于帧结束时为 `null`），仍然不记路径与行列；插件自身回调（`lafSetTimeout` / `lafSetInterval` 的函数回调）同步耗时 ≥16ms 记 `self.detail[{t,ms,fn}]`（环 10，`fn` 最长 80，空为 `anonymous`），包装保留 `this` / 参数 / 返回值 / 异常与函数名；样本带 `host`。T1 的计数口径不变：观测器的定时器本来就全走安装前原始实现。
+- 5.3 画面跳动归因（`jumpDiagOn`，默认开，只读）：`document` 上四个被动监听（`wheel/touchstart/pointerdown/keydown`，`keydown` 只认滚动键；挂在捕获阶段，移除时同参——冒泡阶段可能被宿主或第三方的 `stopPropagation()` 截断，未在实机确认，捕获阶段不依赖它）只在内存记输入时间戳；相邻两次时间线 `scroll` 的 `scrollTop` 相差 ≥120px 且距最近输入 >200ms 记一次跳动，容器换元素时重置基线；按 `follow`（`data-following="true"`）→ `loadOlder`（距最近一次**成功**补页完成 ≤500ms，数据来自 `loadOlder` 观测包装，滚动诊断关闭时不命中）→ `bottom`（向下且距底部 <8px）→ `other` 取第一个命中。环 10 条 `{t,px,kind}`；`scrollHeight/clientHeight` 只在确实跳动时读；拖拽滚动条超过 200ms 可能记成 `other`。
+- 5.7 左栏只读观测（并入 `jumpDiagOn`）：每次采集一次 `querySelectorAll("[data-task-item-key]")` 取顺序数组（只在内存比较，不输出 key）；`reorder` 每周期最多 +1；`moved` = 两次**共有**条目里相对顺序变了的最少条数（最长不下降子序列之外的条数，相邻两条换位记 1；虚拟列表换掉的条目不计；任一数组为空只重建基线）；`scrollJump` = 左栏滚动容器 `scrollTop` 相差 ≥32px 的次数；明细 `{t,moved,px}` 只在顺序变化时追加。不新增监听器 / 定时器 / rAF。
+- 5.8 风暴期节流（`stormGuardOn`，默认关，实验，需 `lafDiagOn` 同时开启）：最近 10s 的 ≥100ms 长帧时间戳环只复用 LoAF 回调；≥6 帧进入（`hits++`）、<3 帧退出，在压入新时间戳、计算通知窗口、采集三个时点评估；风暴期内通知窗口 = `max(原窗口, 300ms)`，不跳过、不丢弃通知，退出后下一条通知立即按原窗口；`storm={on,active,hits}`，关闭为 `null`；`hits` 在关→开、暂停、自禁用、`__lagfixOff()` 清零，换 store 不清零。代价是风暴期里内容最多晚 180ms。
+- 5.5 日志轮转不覆盖：观测日志超过 5MB 时改名到「已有最大序号 + 1」（只增不复用：预算清理删掉最旧的 `.1` 后，复用会让新的归档又叫 `.1`、序号不再代表新旧；序号从目录里同前缀的纯数字后缀取，候选用 `lstatSync` 复核，只有 `ENOENT` 才算空闲，被占用就顺延），上限 `.999`，排满或读不到目录时不再轮转、继续写当前文件并对同一文件名只写一条运行日志。样本落盘串在同一条链上（`appendChain`）：多窗口同一轮追加时轮转一个做完再做下一个，不会重复选同一个序号；落盘失败写一条运行日志、链尾始终已结算，改名失败写「日志轮转失败」并继续写当前文件。只改名，不新增删除路径；预算清理与 14 天清理代码不改（多代归档本就在白名单内）。代价：50MB 预算下留存变成最近约半天（13–15 小时）的连续数据，旧日志更早被删；`main.log` 的 1MB→`.1` 轮转不在范围内。
+- 5.6 报告：只认 `observe-YYYYMMDD.jsonl` 与 `.序号`；按（日期, 文件首条样本时间）取新→旧（每个候选文件只读开头 64 行；不靠序号——更早的构建会复用被清理删掉的序号；日期不真实、年份越界或序号不合规的文件名不认），最新文件不足 20 条就并入上一代直到 ≥20 条或没有更早文件，合并后按 `t` 排序，首行列出纳入的文件；输出宿主版本与遮罩项状态；新增「长帧构成」（插件补发窗口内 / 插件自身回调 / 第三方 / 无脚本帧，明细按整条内容去重；自身回调用 `self` 环在 `[帧结束−帧时长−5ms, 帧结束+5ms]` 内匹配，差值标为回调之后的其它工作；整份日志没有 `lagfix-observe.js` 而 `self.count` 曾 >0 时提示源码地址未生效）、「画面跳动」（次数为下界）、「自动补页」（`loadOlderDetail` 按 `t` 去重，分 scroll/initial/unknown，标明下界）、「左栏」（中性解读，不下结论）、「节流窗口」（样本当时「合并刷新」已关闭时风暴期占用不算，明说这一项不起作用）；「是否在输出」补上「可见会话 DOM 比同窗口上一条可见样本在增长」，汇总行写明按此计入的条数；旧样本缺字段显示 `-`，不回退成 `0`。
+- 清理：`__lagfixOff()` / 自禁用 / 暂停三条路径清掉 `data-lagfix-scroll`、遮罩定时器与在途自检 rAF、四个输入监听、自身计时 / 跳动 / 左栏环与汇总、风暴期时间环与计数；`resetJump()` 同时清各容器的滚动基线与补页时刻；`__lagfixOff()` 把 `jumpDiagOn` / `stormGuardOn` 与其它开关一并置关（自禁用只在内存里关实验项 `stormGuardOn`）；暂停与自禁用样本带 `mask/self/jump/nav/storm:null` 且不读 DOM；`scroll` 监听的保留条件加入 `jumpDiagOn`。
+- 面板：遮罩行说明随自检结果切换；观测 → 诊断卡片新增「画面跳动归因」（默认开）；实验卡片新增「连续卡顿时放慢刷新 · 实验」（默认关，「合并刷新」关闭时该行禁用）。
+- 明确不做：不加「自动补页刹车」，不改 `loadOlder` 的触发 / 页大小 / 返回值；不改任何现有缓解项的行为、默认值、门槛；不新增比 300ms 更高的档位；不读标题、项目名或任何文本；不折叠/隐藏内容，不改消息、会话、工具结果，不读 `db.sqlite`，不开 CDP，不联网上报。验收目标是「适配正确、归因可信」，不设性能过线门槛。
+- 5.8 的 A/B 门槛（未过线永久默认关闭并如实标注）：同一会话、同一段历史、同样的输出与滚动路径，关 → 开 → 关至少 3 轮；长帧数或长帧总时长下降 ≥20%；帧 P95 不退化 >10%；顶部空白 ≤300ms、锚点漂移 ≤48px；内容出现时刻的中位延迟增加 ≤200ms。
+- 行为规格见 `docs/specs/v0.4.6-host-4.0-contract.md`；拍板页见 `docs/decisions/v0.4.6-host-4.0-contract.html`；发布说明见 `docs/releases/v0.4.6.md`。
+
 ## 7. 版本与发布
 
 每次版本变更必须同步以下位置，缺一不可：
@@ -299,6 +326,7 @@ v0.4.5 已拍板范围（推荐 A：浏览器面板与回前台归因，只读�
 | `plugins/zcode-lagfix/hooks/hooks.json` | 描述里的版本号 |
 | `README.md` | 顶部 badge、当前版本说明、路线图 |
 | `plugins/zcode-lagfix/lagfix-observe.js` | 面板底部版本行 |
+| `plugins/zcode-lagfix/lagfix-main.cjs` | 启动日志里的版本号 |
 | `docs/releases/vX.Y.Z.md` | 新增/修复/安装注意/验证/已知边界 |
 | `docs/specs/vX.Y.Z-*.md` | 本版行为规格（先于实现） |
 
@@ -323,9 +351,9 @@ python tests/peer_gate.py       # 多插件收尾礼让
 python tests/smoke_asar.py      # 合成 asar 夹具，绝不碰真实安装目录
 python tests/install_remove.py  # 卸载异常边界
 node tests/observe_smoke.mjs    # 渲染端 observer 冒烟
-python tests/report_session_diag.py  # 报告会话桶/补页明细的边界（旧样本、回退、关闭、坏行）
+python tests/report_session_diag.py  # 报告：会话桶/补页明细/宿主版本与遮罩状态/长帧构成/画面跳动/左栏/自动补页/节流窗口/多代归档合并的边界（旧样本、回退、关闭、坏行）
 node tests/update_check.mjs     # 主进程检查更新：白名单/重定向/版本比较/体积上限（不联网）
-node tests/log_budget.mjs       # 主进程日志预算：超限删最旧/保留活动文件/14 天清理（假 fs，不写盘）
+node tests/log_budget.mjs       # 主进程日志预算：超限删最旧/保留活动文件/多代轮转不覆盖/序号排满/注入源码地址与宿主版本/14 天清理（假 fs，不写盘）
 ```
 
 规则：
@@ -339,8 +367,8 @@ node tests/log_budget.mjs       # 主进程日志预算：超限删最旧/保留
 ## 9. 日志与隐私
 
 - 运行时目录：`~/.zcode/zcode-lagfix/`。
-- 观测/运行日志共享总预算（默认 50MB，可在面板调整），单个 `observe-*.jsonl` 5MB 轮转，14 天保留。清理只允许删 `~/.zcode/zcode-lagfix/` 直接子项里命中白名单的普通文件；删前 `lstat` 复核非符号链接、非目录、路径未越界；活动 `observe-*.jsonl`、未轮转日志与 `settings.json` 永不删除，任何异常一律跳过。
-- 只记录指标、窗口 id、设置快照、会话 sid 与计数、`loadOlder` 元数据、长帧的脚本文件名与调用点（`invoker` 截断 120 字符，不含路径/源码位置）；不记录提示词、回复、文件内容、分页内容、消息 id、工具参数。
+- 观测/运行日志共享总预算（默认 50MB，可在面板调整），单个 `observe-*.jsonl` 5MB 轮转（v0.4.6 起改名为「已有最大序号 + 1」`.1`、`.2`…，只增不复用、不覆盖已有归档；序号排到 `.999` 后不再轮转），14 天保留。留存代价：不覆盖之后，默认 50MB 只够最近约半天（13–15 小时）的连续数据，旧日志会比以前更早被预算清理删掉；调大上限只会少删，调小会立刻删除最旧的归档且不可恢复。清理只允许删 `~/.zcode/zcode-lagfix/` 直接子项里命中白名单的普通文件；删前 `lstat` 复核非符号链接、非目录、路径未越界；活动 `observe-*.jsonl`、未轮转日志与 `settings.json` 永不删除，任何异常一律跳过。
+- 只记录指标、窗口 id、设置快照、会话 sid 与计数、`loadOlder` 元数据、长帧的脚本文件名与调用点（`invoker` 截断 120 字符，不含路径/源码位置）、长帧最贵脚本的函数名（截 64）与触发类型、宿主版本、左栏条目顺序变化的次数与滚动位置（不含 key、标题、项目名）；不记录提示词、回复、文件内容、分页内容、消息 id、工具参数。
 - UI 日志用 `packages/ui/src/logger.ts` 的等价约束不适用于本仓库；本仓库渲染端不引入宿主 logger，调试输出走观测器内部 `err()`/日志，不往控制台刷敏感信息。
 - 不把日志文件提交进 git。
 
@@ -372,6 +400,14 @@ node tests/log_budget.mjs       # 主进程日志预算：超限删最旧/保留
 - 注入行必须与 zusage 的 `inject-main.cjs` / `[zusage] load failed` 错开；loader 名 `lagfix-main.cjs` 不要改。
 - Windows 下 `.cmd` 文件编码敏感（GBK/UTF-8 与 `chcp` 的顺序会影响中文显示）；改启动器时保留现有注释里的编码约定。
 - 任何新增的全局监听器/属性都要在 `__lagfixOff()`、关闭开关、observer 自禁用三条路径清理。
+- 明细环「未变化发 `[]`」：消费端向前找最近一次非空数组；测试里必须在变化后的**第一次** `collect()` 就把明细缓存下来，连续两次 `collect()` 第二次只会拿到 `[]`。
+- 报告合并多代归档按（日期, 代际）排序，不能按文件名（`.10` 会排在 `.2` 前）；序号越大越新（`.1` 最早），`_observe_key` 的代际用正数——写成负号会把最旧的 `.1` 当成最新归档并入（v0.4.6 三审抓到过）。
+- 环形明细的「并排上下文」如果取自样本的周期字段（长帧数、长任务数），要先按样本去重再汇总：一条样本会带出多条明细，按明细累加会把数字成倍放大。
+- 风暴期下限 300ms 不进 1 秒缓存：测试里在风暴期内等插件定时器补发要等 ≥400ms。
+- 轮转找空闲序号时只有 `lstatSync` 抛 `ENOENT` 才算空闲，其它错误（权限、悬空链接）一律按已占用处理，宁可多试下一个也不覆盖。
+- 测试桩的 `appendChild` 不会把节点从旧父节点摘走：用例里换父节点要先 `removeChild`，否则旧容器仍然 `contains` 条目，「缓存失效后重新找」的路径根本走不到。主进程假 fs 的 `promises.rename` 延后一拍才真正改名，并发时序才复现得出来。
+- 轮转序号只增不复用：按「最小空闲序号」命名时，预算清理删掉 `.1` 后新的归档会重新占用 `.1`，序号不再代表新旧，按序号读日志的报告会接错代（v0.4.6 三审抓到过）。报告一律按文件内容的首条时间戳排，不依赖文件名。
+- 主进程 `log()` 自己也经 `fs.promises.appendFile` 写 `main.log`：假盘里注入落盘失败要限定文件名，否则第一次失败会被随后的运行日志吃掉，用例看似通过其实没测到。
 
 ## 13. 对外介绍页与视觉
 

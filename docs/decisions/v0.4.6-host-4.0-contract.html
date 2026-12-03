@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>v0.4.6 拍板页 · 宿主 4.1.2 适配与归因可信化（A）</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  body{margin:0;background:#0d1117;color:#c9d1d9;font:14px/1.7 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  .wrap{max-width:980px;margin:0 auto;padding:32px 20px 80px}
+  h1{font-size:24px;margin:0 0 4px;color:#f0f6fc}
+  h2{font-size:17px;margin:40px 0 12px;color:#f0f6fc;border-left:3px solid #388bfd;padding-left:10px}
+  h3{font-size:15px;margin:20px 0 8px;color:#e6edf3}
+  .sub{color:#8b949e;font-size:13px}
+  .chips{margin:10px 0 0}
+  .chip{display:inline-block;background:#161b22;border:1px solid #30363d;border-radius:999px;padding:2px 12px;font-size:12px;margin:0 6px 6px 0;color:#8b949e}
+  .chip b{color:#58a6ff}
+  .card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:14px 18px;margin:12px 0}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0}
+  @media (max-width:640px){.grid{grid-template-columns:repeat(2,1fr)}}
+  .stat{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 14px}
+  .stat .v{font-size:22px;color:#58a6ff;font-weight:600}
+  .stat .v.red{color:#f85149}
+  .stat .v.green{color:#3fb950}
+  .stat .v.warn{color:#d29922}
+  .stat .k{font-size:12px;color:#8b949e}
+  table{border-collapse:collapse;width:100%;font-size:13px;margin:10px 0}
+  .tw{overflow-x:auto}
+  th,td{border:1px solid #30363d;padding:6px 10px;text-align:left;vertical-align:top}
+  th{background:#161b22;color:#e6edf3;white-space:nowrap}
+  td.ms{font-variant-numeric:tabular-nums;white-space:nowrap}
+  .bad{color:#f85149}.good{color:#3fb950}.dim{color:#8b949e}.warn{color:#d29922}
+  code{background:#1f2937;border-radius:4px;padding:1px 5px;font-size:12px;color:#79c0ff;overflow-wrap:anywhere}
+  pre{background:#0b1220;border:1px solid #30363d;border-radius:8px;padding:12px 14px;overflow:auto;font-size:12px;line-height:1.6;color:#c9d1d9}
+  .rec{border-color:#238636;background:linear-gradient(180deg,rgba(35,134,54,.15),rgba(35,134,54,.05))}
+  .rec .tag,.tag{color:#3fb950;font-weight:600}
+  .drop{opacity:.75}
+  ul,ol{margin:8px 0;padding-left:22px}
+  li{margin:4px 0}
+  .q{background:#161b22;border:1px solid #d29922;border-radius:8px;padding:12px 16px;margin:10px 0}
+  .q b{color:#d29922}
+  .gate{background:rgba(56,139,253,.10);border:1px solid #388bfd;border-radius:8px;padding:10px 14px;margin:14px 0;font-size:13px}
+  footer{margin-top:48px;color:#484f58;font-size:12px;border-top:1px solid #21262d;padding-top:16px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>v0.4.6 拍板页 · 宿主 4.1.2 适配与归因可信化（A）</h1>
+<div class="sub">2026-11-24 起草 · 2026-12-03 复核更新：宿主已是 4.1.2（两次只读核对），补入 12-01 / 12-02 的实机日志 · 先拍板，后写规格与代码</div>
+<div class="chips">
+  <span class="chip">拟议版本 <b>v0.4.6</b></span>
+  <span class="chip">当前插件 <b>v0.4.5</b>（已在 4.1.2 上运行）</span>
+  <span class="chip">数据源 <b>observe-20261118 ~ 20261203</b>（每天只剩最后一段）</span>
+  <span class="chip">宿主 <b>ZCode 4.1.2</b>（4.0.0 起去掉了时间线遮罩）</span>
+  <span class="chip">状态 <b>待拍板</b></span>
+  <span class="chip">新增开关 <b>1 个只读（默认开）</b> + 可选 1 个实验（默认关）</span>
+</div>
+
+<h2>00 · 一句话</h2>
+<div class="card">
+宿主在 11-30 晚升到 4.1.2。12-01 与 12-03 两次只读核对安装版包：lagfix 依赖的 17 个挂点全部还在；时间线消息层上仍然没有遮罩（包内写遮罩的 7 处代码都在别的组件里）。所以 lagfix 从 v0.3.1 起默认开启的「滚动时临时关闭消息层遮罩」在 4.0.0 之后的新宿主上一直没有作用对象，每次滚动仍会在根节点上加减一次属性。其余挂点和 store 接口不用跟着改。<br><br>
+更要紧的是归因。12-01、12-02 两天的日志里，长帧明细的脚本记录共 542 条，来源仍然 100% 为空；其中 380 条是「来源为空的定时器回调」，合计 58.9 秒，占 12-02 长帧时间的一半以上。按现有的上下文信号归类，<b>57% 的长帧时间落在「插件补发前后 1 秒内」或「滚动后 2 秒内」</b>——推断是通知进入 → 插件合并补发 → 宿主在同一个任务里同步渲染，但现有字段只能说明时间上挨着，还证明不了调用关系。T1 一条都没记到：插件自己的补发定时器按设计不测自己，宿主的渲染又发生在同一个任务的后半段。在这种数据上挑缓解项仍然等于猜。<br><br>
+v0.4.6 建议做四件事：<b>让遮罩项自检停用</b>、<b>把「来源为空」拆成能区分的几类</b>、<b>加一组只读的画面跳动归因</b>、<b>让日志轮转不再覆盖旧归档</b>（每天仍只留得到约 2 小时，见 3.5）。这四件事都不改任何缓解项的行为和默认值。<br><br>
+11-25 的补页潮在 12-01、12-02 又各出现了一次（见 3.8）：切进一个超大会话后 30 秒内宿主自动补 6,800 – 11,000 行，DOM 涨到 13,000 – 18,000；之后在这个会话里输出时，每分钟 50 – 120 帧 ≥100ms，而同一时间在小会话里输出只有 1 – 12 帧。现有的节流自适应在这种时候基本不触发（长帧密集的样本里 79% 的窗口仍是 120ms）。这是目前数据指向最明确的一个优化点，但改它会改变内容出现的时机，所以只适合做成<b>默认关闭的实验</b>并用 A/B 验收（见 5.8、第 7 问）。11-24 曾怀疑的 zusage 统计行早已排除，不再追（见 3.6）。<br><br>
+另外你反馈的左栏跳动：4.1.2 上左栏仍按更新时间排序，加上虚拟列表动态测高（见 3.7）。lagfix 改不了宿主排序，只能只读观测，见第 6 问。
+</div>
+
+<h2>01 · 宿主 4.0.0 / 4.1.2 改了什么</h2>
+<div class="tw"><table>
+<tr><th>项目</th><th>3.17.2（本机源码基线）</th><th>4.0.0 / 4.1.2（安装版包内实际代码）</th><th>对 lagfix 的影响</th></tr>
+<tr>
+  <td>消息层遮罩</td>
+  <td><code>ConversationTimeline.tsx:1045</code> 的 <code>syncMessageLayerMask</code>：滚动、尺寸变化时给消息层写 6 个遮罩样式并读几何</td>
+  <td>消息层元素只有两个 data 属性和 class，没有 ref、没有 style；全包唯一一处运行期写 <code>maskImage</code> 的地方在「分享」弹层的滚动区；样式表里没有针对时间线消息层的遮罩规则</td>
+  <td class="bad">遮罩项失去对象 → 5.1</td>
+</tr>
+<tr>
+  <td>滚动处理</td>
+  <td>每次滚动都调 <code>syncMessageLayerMask</code></td>
+  <td><code>onScroll</code> 只做三件事：判定来源（用户 / 程序 / 布局）、读 <code>scrollTop</code> / <code>clientHeight</code> / <code>scrollHeight</code>、接近顶部时触发补页</td>
+  <td class="good">滚动更轻；滚动观测与翻页降频不受影响</td>
+</tr>
+<tr>
+  <td>会话根节点</td>
+  <td>无</td>
+  <td>新增 <code>data-session-pane-root</code>，与 <code>data-session-id</code> 写在同一节点；<code>data-session-id</code> 全包只有这一处写入</td>
+  <td class="good">分桶键不用改</td>
+</tr>
+<tr>
+  <td>正在生成的一轮</td>
+  <td>在历史列表内</td>
+  <td>独立单元 <code>data-v4-live-tail</code>；只有运行中才带 <code>data-v4-running-live-tail</code></td>
+  <td class="good">O4 的排除条件仍成立</td>
+</tr>
+<tr>
+  <td>标注标记层</td>
+  <td>无</td>
+  <td>消息层内新增 <code>data-conversation-annotation-marks</code>，会计算行的矩形位置</td>
+  <td class="dim">宿主行为，本版不处理，列入观察</td>
+</tr>
+<tr>
+  <td>滚动容器上的状态属性</td>
+  <td>已有</td>
+  <td><code>data-window-row-count</code>、<code>data-total-row-count</code>、<code>data-loading-older</code>、<code>data-following</code>、<code>data-v4-timeline-scroll-locked</code> 都还在</td>
+  <td class="dim">本版只读 <code>data-following</code>，给跳动归因用</td>
+</tr>
+<tr>
+  <td>性能机制</td>
+  <td>—</td>
+  <td>仍然没有 <code>PerformanceObserver</code>、长帧观测、<code>postTask</code>；<code>content-visibility</code> 只出现在分享只读视图</td>
+  <td class="dim">O4 仍有意义；归因仍只能靠插件</td>
+</tr>
+<tr>
+  <td>store 接口</td>
+  <td><code>subscribe(listener)</code>、<code>loadOlder(60)</code>、单次上限 200、<code>not-enough-queries</code> 终态</td>
+  <td>全部不变</td>
+  <td class="good">合并通知、翻页降频、切换回填页都不用改</td>
+</tr>
+</table></div>
+<p class="sub">基线只有本机 v3.17.2 源码和 AGENTS 第 5 节维护到 3.19.1 的契约记录，中间几版没有源码，无法确定遮罩逻辑具体在哪一版被移除，只能确认 4.0.0 里已经没有。包内代码是压缩过的，函数名不可读，以上结论依据的是属性名、样式属性名和选择器常量。</p>
+<div class="gate"><b>4.1.2 复核（12-01、12-03 两次，只读）：</b>宿主在 11-30 21:30 升到 4.1.2。第 02 节的 17 个挂点全部还在；时间线消息层元素仍然只有两个 data 属性和 class，没有 ref、没有 style。包内写 <code>maskImage</code> 的 7 处都在别的组件里——滚动条、文字溢出淡出、思考块、一个虚拟滚动区的上下渐隐、工具轨迹折叠块——没有一处以时间线消息层为对象，<code>syncMessageLayerMask</code> 也不存在。上面的结论对 4.1.2 同样成立。</div>
+
+<h2>02 · 挂点核对：17 个在 4.0.0 与 4.1.2 上都还在</h2>
+<div class="tw"><table>
+<tr><th>宿主标记</th><th>包内出现</th><th>备注</th></tr>
+<tr><td><code>[data-session-id]</code></td><td class="ms">1</td><td>会话根节点</td></tr>
+<tr><td><code>[data-projection-seq]</code></td><td class="ms">1</td><td>没有投影时是空串，v0.3.2 起已按占位处理</td></tr>
+<tr><td><code>[data-v4-timeline-scroll="true"]</code></td><td class="ms">1</td><td>滚动容器</td></tr>
+<tr><td><code>[data-v4-timeline-message-layer="true"]</code></td><td class="ms">2</td><td>元素本身，以及宿主标注层用的选择器常量；元素还在，只是上面没有遮罩了</td></tr>
+<tr><td><code>[data-v4-turn-unit="true"]</code></td><td class="ms">2</td><td>虚拟单元，以及正在生成的一轮</td></tr>
+<tr><td><code>[data-v4-timeline-virtual-history="true"]</code></td><td class="ms">1</td><td></td></tr>
+<tr><td><code>.chat-composer-input-surface</code></td><td class="ms">1</td><td></td></tr>
+<tr><td><code>[data-v4-back-to-bottom-anchor="composer-dock"]</code></td><td class="ms">2</td><td>元素，以及宿主自己的选择器常量</td></tr>
+<tr><td><code>[data-workspace-side-frame="true"]</code></td><td class="ms">2</td><td>仍与 <code>aria-hidden</code> 同节点</td></tr>
+<tr><td><code>[data-panel]</code></td><td class="ms">3</td><td></td></tr>
+<tr><td><code>transition-[flex-grow]</code></td><td class="ms">1</td><td>仍是开合时才加的三个 class 之一</td></tr>
+<tr><td><code>[data-row-id]</code></td><td class="ms">11</td><td>也用于时间线以外的组件；O4 的选择器已限定在轮次单元内</td></tr>
+<tr><td><code>[data-v4-running-live-tail]</code></td><td class="ms">1</td><td></td></tr>
+<tr><td><code>[data-browser-use-tab-id]</code></td><td class="ms">1</td><td>未选中的 tab 仍保留 guest</td></tr>
+<tr><td><code>[data-side-pane-content-slot]</code></td><td class="ms">1</td><td></td></tr>
+<tr><td><code>[data-slot="tabs-content"]</code>、<code>browser-webview</code></td><td class="ms">1 / 1</td><td>人类浏览器的选中 tab 与 guest</td></tr>
+<tr><td><code>[data-slot="hover-card-content"]</code></td><td class="ms">1</td><td>角标避让用</td></tr>
+</table></div>
+
+<h2>03 · 实机数据</h2>
+
+<div class="grid">
+  <div class="stat"><div class="v green">2.57 → 1.43</div><div class="k">每分钟 ≥100ms 长帧<br>3.19.1 → 4.0.0</div></div>
+  <div class="stat"><div class="v">3.4 → 3.6</div><div class="k">每分钟长任务</div></div>
+  <div class="stat"><div class="v">6 / 6 ms</div><div class="k">帧 P50 / P95 中位<br>两版相同</div></div>
+  <div class="stat"><div class="v red">561ms</div><div class="k">4.0.0 最长帧</div></div>
+  <div class="stat"><div class="v red">542 / 0</div><div class="k">12-01 – 12-02 长帧里的脚本记录条数 /<br>其中带文件名的条数</div></div>
+  <div class="stat"><div class="v red">58.9s</div><div class="k">12-02「来源为空」的定时器回调<br>380 条，占当天长帧时间的 53%</div></div>
+  <div class="stat"><div class="v red">57%</div><div class="k">12-02 的长帧时间里，落在插件补发前后 1 秒内<br>或滚动后 2 秒内的比例（推断走补发路径，待 5.2 证实）</div></div>
+  <div class="stat"><div class="v warn">79%</div><div class="k">长帧密集的 3 秒样本里<br>节流窗口仍是 120ms 的比例</div></div>
+  <div class="stat"><div class="v warn">46%</div><div class="k">4.0.0 长帧里<br>没有任何 ≥50ms 脚本的比例</div></div>
+  <div class="stat"><div class="v red">19,711</div><div class="k">11-25 补页潮的 DOM 峰值<br>（目标 &lt;6,000）</div></div>
+  <div class="stat"><div class="v red">414ms</div><div class="k">同一时段的帧时长中位<br>最长 4,440ms</div></div>
+  <div class="stat"><div class="v red">429.8s</div><div class="k">12 分钟里花在补页上的总时间<br>占墙钟 59%</div></div>
+</div>
+
+<h3>3.1 两版对比</h3>
+<div class="tw"><table>
+<tr><th>指标</th><th>3.19.1（11-22 ~ 11-23 13:18）</th><th>4.0.0（11-23 13:18 ~ 11-24 11:55）</th></tr>
+<tr><td>可见时长</td><td class="ms">17.9 分钟</td><td class="ms">133.2 分钟</td></tr>
+<tr><td>长任务 / 分钟</td><td class="ms">3.4</td><td class="ms">3.6</td></tr>
+<tr><td>帧 P50 / P95 中位</td><td class="ms">6 / 6ms</td><td class="ms">6 / 6ms</td></tr>
+<tr><td>≥100ms 长帧</td><td class="ms">46（2.57 / 分钟）</td><td class="ms">191（1.43 / 分钟）</td></tr>
+<tr><td>最长帧</td><td class="ms">329ms</td><td class="ms bad">561ms</td></tr>
+<tr><td>采样间隔</td><td class="ms">—</td><td class="ms">中位 3.0s；最大 6.5s，超过 4 秒的 1 次</td></tr>
+<tr><td>DOM 节点</td><td class="ms">—</td><td class="ms">中位 4198，最高 6287</td></tr>
+</table></div>
+<p class="sub">两段用的会话、时段都不同，zusage 在 4.0.0 这段的大部分时间里也在运行，不是受控对比。能说的只有两点：4.0.0 上每分钟长帧没有变多，帧中位没变。不能据此说 4.0.0 更快。另外两段都只是每天留到最后的尾段：3.19.1 实际只有 11-22 晚上 22:29 之后，4.0.0 主要是 11-23 晚上 21:33 之后和 11-24 上午（见 3.5）。</p>
+
+<h3>3.2 4.0.0 上的长帧构成（191 帧，合计 30.1 秒）</h3>
+<div class="tw"><table>
+<tr><th>类别</th><th>帧数</th><th>合计</th><th>最长</th><th>现在能说什么</th></tr>
+<tr>
+  <td>只有「来源为空」的定时器脚本</td>
+  <td class="ms bad">101</td><td class="ms">16.2s</td><td class="ms">460ms</td>
+  <td>其中 36 帧落在插件补发通知的窗口内，65 帧不在。分不出是插件、zusage 还是宿主注入片段</td>
+</tr>
+<tr>
+  <td>没有任何 ≥50ms 脚本</td>
+  <td class="ms bad">89</td><td class="ms">13.8s</td><td class="ms">561ms</td>
+  <td>时间花在脚本之外。分不出是样式 / 布局 / 绘制，还是别的任务</td>
+</tr>
+<tr class="drop"><td>其它</td><td class="ms">1</td><td class="ms">0.1s</td><td class="ms">102ms</td><td class="dim">—</td></tr>
+</table></div>
+
+<h3>3.3 归因缺口</h3>
+<ul>
+  <li>截至 11-24 的 309 条，加上 12-01 / 12-02 的 542 条，长帧明细里的脚本记录<b>来源全部为空</b>（98% 是定时器回调）。宿主自己的脚本文件名一次都没出现过。</li>
+  <li>同期 T1 记到的 ≥50ms 定时器回调只有 25 条，全部来自匿名脚本，是 zusage 的 <code>tick</code>、<code>bridgeTick</code>、<code>scanRateLines</code> 等；4.0.0 这段里是 8 条，平时并不重。但 T1 有两个盲区（见 3.4），记录少不能当成「第三方定时器没问题」的证据。</li>
+  <li>「来源为空」的意思是这段代码不是从文件加载的，而是被注入执行的。宿主主进程注入的片段、zusage 的覆盖层、lagfix 的观测器都属这一类，现在三者混在同一栏里。</li>
+</ul>
+<div class="card">
+<b>两条线索</b>（都是推断，尚未直接验证）：
+<ol>
+  <li>插件合并通知后延迟补发，宿主的同步渲染紧跟着补发回调执行，浏览器把整段都算在这颗定时器上。T1 只量回调自身的同步耗时，量不到后面那段。</li>
+  <li>插件自己的定时器用的是安装前的原始方法，T1 按设计不测。T1 里「跳过插件自己调度」的规则匹配的是堆栈里的文件名，而观测器是被注入执行的，堆栈里只有 <code>&lt;anonymous&gt;</code>，所以这条规则在实机上应当从未命中。</li>
+</ol>
+</div>
+
+<h3>3.4 第三方开关的前后对照：zusage「回答末尾追加统计行」</h3>
+<div class="gate"><b>这段已被 3.6 推翻。</b>11-25 20:57 统计行已关闭，22:09 仍出现更严重的风暴。所以下面的差异不能归给统计行，只能说明「浏览器面板 + 输出」这个条件本身风险高。保留在这里是为了记录口径和教训。</div>
+<p>你在 11-24 11:42 打开了 zusage 的这个开关（它的配置文件修改时间是 11:42:16），随后反馈画面又在跳。把今天 10:37–12:58 留存的样本按 5 分钟切开，只列有流式输出的时段（「流式」指这 3 秒里观察到了宿主提交）：</p>
+<div class="tw"><table>
+<tr><th>时段</th><th>统计行</th><th>侧栏</th><th>流式样本</th><th>该会话已加载页数</th><th>≥100ms 长帧 / 分钟</th><th>帧 P95 中位</th></tr>
+<tr><td class="ms">11:00–11:40（7 段）</td><td class="ms">关</td><td>以关为主，其中 3 段有浏览器面板开着的样本</td><td class="ms">3–85</td><td class="ms">21–59</td><td class="ms good">0.2–1.8</td><td class="ms good">14ms</td></tr>
+<tr><td class="ms">11:45–11:55（3 段）</td><td class="ms">开</td><td>关</td><td class="ms">12–18</td><td class="ms bad">129–193</td><td class="ms warn">2.8–5.2</td><td class="ms warn">40–60ms</td></tr>
+<tr><td class="ms">12:20</td><td class="ms">开</td><td>浏览器面板开</td><td class="ms">44</td><td class="ms bad">206</td><td class="ms bad">54.8</td><td class="ms bad">80ms</td></tr>
+<tr><td class="ms">12:25</td><td class="ms">开</td><td>浏览器面板开</td><td class="ms">90</td><td class="ms bad">206</td><td class="ms bad">176.8</td><td class="ms bad">200ms</td></tr>
+</table></div>
+<p class="sub">「已加载页数」是插件自己的补页计数（每页 60 行），用来代表往上翻了多少历史。11:40 那一段横跨开关时间，没有列入；12:00–12:15 没有流式样本。</p>
+<p>最重的是 12:22–12:30 这 8 分半：1280 帧 ≥100ms，合计 176 秒，帧时长中位 126ms，最长 310ms；每个 3 秒样本里有 19–24 个长任务（约 387 个 / 分钟），最长的一个 387ms；每次滚动事件的处理最长要 160–293ms。那段时间的条件是浏览器面板开着、会话在流式输出，没有切换会话，也没有补页。长帧里挂在定时器回调上的脚本有 1998 条：间隔回调 1453 条（63 秒）、超时回调 545 条（24 秒），平均每条 43 毫秒；其中强制样式 / 布局 73 秒。</p>
+<p>zusage 自己的诊断快照可以排除上一次那条路径：<code>det.nullOwner</code> 自 10:00 起一直是全 0（宽限 0、撤行 0、换代 0），12:52 仍然如此。所以这次不是 #327 的「令牌为空就撤行」。</p>
+<p><b>还分不开的两件事。</b>打开开关之后，你恰好也在同一个会话里往上翻历史，已加载页数从 21 到 206。「页数多」的时段全部落在开关打开之后，数据里没有「开关关着 + 页数很多」的时段可以对照。所以现在只能说：风暴出现在「浏览器面板开着 + 流式输出」的时段，统计行和页数都可能是原因，也可能是两者叠加。3.6 的复查把统计行排除掉了，剩下的嫌疑是补页和页数。</p>
+<div class="card">
+<b>对 lagfix 的意义：</b>这次定位花了一个多小时，结论还只是「两个嫌疑、分不开」，因为现有的三个观测手段在这里都量不到。<br>
+① 长帧明细里的脚本没有函数名，1998 条定时器回调只能看到「是定时器」（5.2 补 <code>fn</code>）。<br>
+② T1 只记单次 ≥50ms 的回调。风暴里的回调平均 43 毫秒，正好落在门槛下面，所以 T1 在这 8 分半里只记到 1 条。<br>
+③ T1 探针重装之后（关了再开，或全局定时器被别人替换；样本里 <code>timer.epoch=1</code>），重装之前登记的间隔定时器不再被计量。
+</div>
+
+<h3>3.5 留存比文档说的少得多</h3>
+<p>查数据时顺带确认了一件影响所有归因的事：<b>日志轮转只保留一代归档</b>。当前文件写满 5MB 就改名为 <code>.1</code>，已有的 <code>.1</code> 被直接覆盖。现在每条样本约 2.9KB、3 秒一条，5MB 只够 1.5 小时，所以每天最多留下最后两个文件、约 3 小时。过去 7 天实际留下的是：</p>
+<div class="tw"><table>
+<tr><th>日期</th><th>实际留存</th><th>时长</th></tr>
+<tr><td class="ms">11-18</td><td class="ms">21:51 – 23:59</td><td class="ms">2.1 小时</td></tr>
+<tr><td class="ms">11-19</td><td class="ms">21:03 – 23:59</td><td class="ms">2.9 小时</td></tr>
+<tr><td class="ms">11-20</td><td class="ms">21:13 – 23:59</td><td class="ms">2.8 小时</td></tr>
+<tr><td class="ms">11-21</td><td class="ms">22:28 – 23:59</td><td class="ms">1.5 小时</td></tr>
+<tr><td class="ms">11-22</td><td class="ms">22:29 – 23:59</td><td class="ms">1.5 小时</td></tr>
+<tr><td class="ms">11-23</td><td class="ms">21:33 – 23:59</td><td class="ms">2.4 小时</td></tr>
+<tr><td class="ms">11-24</td><td class="ms">22:25 – 23:59</td><td class="ms">1.6 小时</td></tr>
+<tr><td class="ms">11-25</td><td class="ms">20:31 – 22:37</td><td class="ms">2.1 小时（现已被预算清理删除）</td></tr>
+<tr><td class="ms">11-26</td><td class="ms">23:46 – 23:59</td><td class="ms">13 分钟（更早的归档已被预算清理删除）</td></tr>
+<tr><td class="ms">11-27</td><td class="ms">22:02 – 23:59</td><td class="ms">1.9 小时</td></tr>
+<tr><td class="ms">11-28</td><td class="ms">21:52 – 23:59</td><td class="ms">2.1 小时</td></tr>
+<tr><td class="ms">11-29</td><td class="ms">21:34 – 23:59</td><td class="ms">2.4 小时</td></tr>
+<tr><td class="ms">11-30</td><td class="ms">21:40 – 23:59</td><td class="ms">2.3 小时</td></tr>
+<tr><td class="ms">12-01</td><td class="ms">22:01 – 23:59</td><td class="ms">2.0 小时</td></tr>
+<tr><td class="ms">12-02</td><td class="ms">21:41 – 23:59</td><td class="ms">2.3 小时</td></tr>
+<tr><td class="ms">12-03</td><td class="ms">06:14 – 08:34</td><td class="ms">2.3 小时，仍在增长</td></tr>
+</table></div>
+<p>所以本页说的「7 天数据」其实是 7 天里每天的最后一段，其中 6 天都落在晚上 9 点以后。11-25 白天 08:47 到 20:31 的数据（插件当天启动后的全部上午和下午）已经被覆盖，无法再核对；11-24 中午那份 10:37–12:52 的记录也已被当晚的轮转覆盖。11-21、11-22 两天同样能从文件时间确认有数据被覆盖。代码注释里的假设是「每 5 秒一条，约 8MB 一天」，那时一天最多轮转一次；采样改成 3 秒、明细变多之后，这个假设已经不成立。</p>
+<p>12-03 复核：11-26 到 12-03 仍然每天只留得到 1.9 – 2.4 小时；11-25 及更早的归档已经在 12-03 凌晨被预算清理删除（运行日志 00:00 和 01:33 各删了 1 个最旧文件）。现在每条样本约 2.9KB、3 秒一条，一小时约 3.5MB。</p>
+<p>预算清理是在工作的：运行日志里 11-16 到 11-23 每天都有「超预算，已删除最旧文件」的记录。14 天清理还没有文件到期过，这次没有验证。问题只在轮转会覆盖。这件事不解决，三段对比（基线 / 问题窗口 / 恢复后）经常凑不齐，所以放进本版，见 5.5。</p>
+
+<h3>3.6 11-25 实机：切回大会话触发补页潮（比统计行严重得多）</h3>
+<p>11-25 20:57 你关掉了 zusage 的统计行（配置文件修改时间 20:57:54，<code>answer_rate_line=false</code>）；渲染端桥接也在这次完全退出后装上了（<code>scopeAttrs=1</code>，<code>nullOwner</code> 仍全 0）。22:07–22:09 你在几个会话之间切换，落到会话 <code>…3187</code> 之后，从 22:09:16 到 22:21:29 出现了连续 12 分钟的补页潮：</p>
+<div class="tw"><table>
+<tr><th>指标</th><th>数值</th></tr>
+<tr><td>补页调用（按时间戳去重）</td><td class="ms bad">240 次，加载 15,480 行（约 258 页）</td></tr>
+<tr><td>补页总耗时</td><td class="ms bad">429.8 秒，占这 12 分钟墙钟的 59%；中位 1.74 秒 / 次，最长 15.4 秒</td></tr>
+<tr><td>触发分类</td><td class="ms">滚动 66 次、初始 2 次、<b>非滚动 172 次</b>（距最近滚动 &gt;2 秒）</td></tr>
+<tr><td>DOM</td><td class="ms bad">3,310 → 19,711（峰值 22:21:13）；当时只挂了 4 个 turn，该会话桶 16,894 个节点</td></tr>
+<tr><td>≥100ms 长帧</td><td class="ms bad">1,192 帧，合计 532 秒；中位 414ms，最长 4,440ms；强制样式 / 布局 193 秒</td></tr>
+<tr><td>长任务</td><td class="ms bad">2,265 个（约 265 / 分钟）</td></tr>
+<tr><td>帧 P95 中位</td><td class="ms bad">400 – 1,400ms；这 13 分钟里约 68% 的时间在长帧里</td></tr>
+<tr><td>长帧脚本</td><td class="ms">TimerHandler 1,529 条（185 秒）、FrameRequestCallback 1,054 条（61 秒）；65 帧完全没有脚本</td></tr>
+<tr><td>上下文分类</td><td class="ms">91% 是 other：现有的 flush / notify / scroll 归类覆盖不到</td></tr>
+</table></div>
+<p>离开这个会话（22:21:36 切到 draft，随后切到小会话）后，DOM 立刻回落到 189 → 2,993，帧 P95 回到 30ms 左右。所以不是全局变慢，是这个会话本身的状态。</p>
+<p><b>为什么现有缓解项没挡住：</b></p>
+<ul>
+  <li><b>O3 翻页降频</b>：门槛是窗口 &gt;3,000 行、两次调用间隔 ≥600ms。这次调用间隔约 3 秒，门槛从未命中；22:09:24 之前窗口还不到 3,000 行。</li>
+  <li><b>O9 切换回填大页</b>：只在真实切换后 30 秒内、且窗口 &gt;3,000 行时生效。切换时窗口只有 840 行，所以大部分调用按 60 行放行，只有最初几页走了 120 行。</li>
+  <li><b>O4 turn 内 content-visibility</b>：开着，但它只减少绘制，不减少 DOM 节点；19,711 个节点仍在文档里，每次补页后的布局仍要遍历。</li>
+  <li><b>大会话保护</b>：只拦 <code>loadAllOlder</code>（全量补拉），不拦分页 <code>loadOlder</code>。今天拦了 51 次，但和这次潮无关。</li>
+</ul>
+<p><b>为什么会连续补 12 分钟：</b>172 / 240 次调用不在滚动后 2 秒内，说明不是你在持续滚，而是宿主在每次 prepend 之后继续补页（维持视口 / 锚点）。宿主没有把这类调用和用户滚动区分开；插件现在也只在 <code>loadOlderDetail</code> 里记了一个 <code>unknown</code>，报告端没有聚合。</p>
+<div class="card">
+<b>这条数据同时推翻了昨天的两个判断：</b><br>
+① <b>统计行不是这次风暴的原因</b>：它已经关了 72 分钟，风暴照样发生，3.4 的对照不能再用。<br>
+② <b>「流式输出」这个口径要修正</b>：<code>frames</code> / <code>commitRate</code> 只统计 <code>data-projection-seq</code> 的变化，正在生成的一轮（live tail）不走这个序号。22:36–22:39 有一段 DOM 从 3,137 涨到 4,025、长帧 159 帧（中位 119ms），但 <code>frames=0</code>——那其实是输出中的渲染，不是空闲。报告把这类时段标成「空闲」会误导。
+</div>
+
+<h3>3.7 左侧导航栏跳动：宿主按更新时间排序 + 虚拟列表动态测高</h3>
+<p>你反馈上下滚动左栏时会话条目会上下换位。查了 4.0.0 的包内代码，12-03 又在 4.1.2 上复核（行标记和虚拟化都还在），左栏是 <code>[data-project-sidebar-panel="navigation"]</code>，里面的任务列表：</p>
+<ul>
+  <li><b>排序</b>：列表按 <code>updatedAt</code> 倒序（<code>QF</code> 比较器：先 updated，再 hostId / 工作区）。正在输出的会话 <code>updatedAt</code> 一直在变，它会往列表顶部走，中间的条目整体下移。</li>
+  <li><b>虚拟化</b>：列表用虚拟滚动（<code>estimateSize: 32</code>，4.1.2 写作 <code>estimateSize:()=&gt;32</code>；<code>measureElement</code> 动态测高；<code>overflowAnchor: none</code>）。滚动时新挂载的行会重新测高；实际高度和 32px 估算不一致时，上方所有行的偏移会重算，看起来就是条目换位 / 跳动。</li>
+  <li><b>行标记</b>：每行有 <code>data-task-item-key</code> / <code>data-grouped-task-key</code>，可以用来读顺序，不用读标题。</li>
+</ul>
+<p>这两条都是宿主行为，lagfix 改不了：要让它不跳，只能改宿主的排序或测量逻辑；用 CSS / <code>order</code> 强行冻结顺序属于改宿主 UI、隐藏真实顺序，按本仓库的边界不做。能做的只有只读观测，见 5.7。</p>
+
+<h3>3.8 12-01 / 12-02 实机（4.1.2）：同一种风暴，分三个阶段</h3>
+<p>lagfix 0.4.5 在 12-02 10:44 重新加载成功。两天留下来的可见样本共 178 分钟（12-01 70.8 分钟、12-02 107.6 分钟；其余时间文档是隐藏的，没有计入）。整体数字：</p>
+<div class="tw"><table>
+<tr><th>指标</th><th>12-01</th><th>12-02</th></tr>
+<tr><td>≥100ms 长帧 / 分钟</td><td class="ms">4.6</td><td class="ms bad">13.9</td></tr>
+<tr><td>长任务 / 分钟</td><td class="ms">4.1</td><td class="ms bad">11.6</td></tr>
+<tr><td>DOM 中位 / 最大</td><td class="ms">3,821 / 4,632</td><td class="ms bad">5,273 / 18,099</td></tr>
+<tr><td>长帧明细（去重）</td><td class="ms">129 帧，18.8 秒</td><td class="ms bad">560 帧，111.9 秒</td></tr>
+<tr><td>其中脚本来源为空</td><td class="ms bad">99 / 99</td><td class="ms bad">443 / 443</td></tr>
+<tr><td>定时器回调脚本</td><td class="ms">95 条，11.5 秒，中位 110ms</td><td class="ms bad">380 条，58.9 秒，中位 147ms，最长 924ms</td></tr>
+<tr><td>补页调用（去重）</td><td class="ms">614 次，42,268 行</td><td class="ms bad">776 次，50,591 行</td></tr>
+<tr><td>会话切换</td><td class="ms">17 次</td><td class="ms">22 次</td></tr>
+</table></div>
+<p class="sub">长帧明细和 T1 明细每个只留 10 条，密集爆发时会丢记录，所以这几行都是下界；统计前按时间戳去重（不去重会把次数算成两三倍）。</p>
+<p><b>切进超大会话之后，同样的三段每次都会出现</b>（以 12-02 的会话 <code>…84be</code> 为例）：</p>
+<div class="tw"><table>
+<tr><th style="width:170px">阶段</th><th>发生了什么</th><th>数字</th></tr>
+<tr><td>① 切换后 30 秒的自动补页</td><td>21:49:48 切进这个会话，之后 30 秒里宿主连续补页</td><td class="bad">130 次补页、9,120 行、补页耗时 5.2 秒；30 秒内 54 帧 ≥100ms，样式 / 布局 3.8 秒；DOM 4,124 → 13,477</td></tr>
+<tr><td>② 在这个会话里往上翻</td><td>21:50 这一分钟</td><td class="bad">195 次补页、11,700 行；107 帧长帧；滚动事件 406 次</td></tr>
+<tr><td>③ 停下来 / 在输出</td><td>21:52 – 21:55 不动；22:04 – 22:06 在输出</td><td class="ms">不动时每分钟 7 – 8 帧；输出时每分钟 51 – 121 帧（DOM 13,900 – 14,300）</td></tr>
+</table></div>
+<p class="sub">对照：同一个晚上在小会话里输出（22:18 – 22:20，DOM 300 – 800），每分钟只有 1 – 12 帧。所以「输出时卡」不是输出本身的问题，是会话的 DOM 规模把每次渲染放大了约十倍。12-01 的 17 次切换里有 12 次在 30 秒内触发了补页，合计 871 次、61,847 行；12-02 的 22 次里有 8 次，合计 546 次、40,400 行。</p>
+<p><b>现有缓解项为什么没挡住：</b>O3 翻页降频你关着；O9 切换回填页只对窗口已超过 3,000 行的调用生效，这几次切换后平均每次补 66 – 75 行（默认 60），只有一小部分调用用上了 120 行；O4 只减少绘制，13,000 – 18,000 个节点仍要参与布局；大会话保护只拦全量补拉。</p>
+<p><b>长帧时间走的是哪条路径</b>（12-02 的 560 帧，按现有的上下文归类）：</p>
+<div class="tw"><table>
+<tr><th>上下文</th><th>帧数</th><th>合计</th><th>含义</th></tr>
+<tr><td>插件补发前后 1 秒内</td><td class="ms bad">191</td><td class="ms bad">33.3 秒（30%）</td><td>合并通知后延迟补发的那一下</td></tr>
+<tr><td>滚动后 2 秒内</td><td class="ms bad">134</td><td class="ms bad">31.0 秒（28%）</td><td>滚动触发的补页 → 通知 → 补发</td></tr>
+<tr><td>其它</td><td class="ms">235</td><td class="ms">47.7 秒（43%）</td><td>现有信号覆盖不到，分不出是谁</td></tr>
+</table></div>
+<p>前两类合计 57%，推断走的是同一条路：通知进入 → 插件合并 → 定时器补发 → 宿主在同一个任务里同步渲染（12-01 是 42%）。这是推断，不是结论：现有的上下文字段只能说明长帧在时间上挨着补发或滚动，证明不了是谁调用了谁；要等 5.2 的源码地址和函数名落地才能坐实。即便坐实，这里的「插件」也只是路径上的中间人：渲染是宿主必须做的功，插件决定的是多久做一次。这两天里挂在间隔回调上的脚本合计约 9 秒（7%），里面有插件每秒一次的角标 / 浮层刷新，也有 zusage 的 600ms 间隔，现在还分不开——但量级上，插件自身的开销不是主因。</p>
+<p>T1 这两天只记到 22 条、共 2.3 秒，全部来自 zusage：<code>hbTick</code> 11 条 0.9 秒（心跳），<code>createVisibleInterval</code> 10 条 1.3 秒（600ms 间隔，最长 218ms）。这不是主因，本版不动 zusage。</p>
+<div class="card">
+<b>节流自适应在这种时候基本不触发。</b>现有规则看的是最近 30 秒帧间隔的 P95：≥80ms 放大到 200ms，≥150ms 放大到 300ms。但长帧是少数帧——每 3 秒有 6 帧以上长帧时，P95 的中位只有 36ms，够不到 80ms 的门槛。两天里长帧密集的 3 秒样本（≥3 帧）共 222 个，其中 <b>175 个（79%）的窗口仍是 120ms</b>。也就是说，每次渲染要 150 – 250ms 的时候，插件仍然每 120ms 放一次通知。<br><br>
+这是目前数据指向最明确的一个优化点。但改它会改变内容出现的时机，所以只适合做成默认关闭的实验，并用 A/B 验收（见 5.8、第 7 问）；本版默认路径的节流行为不变。
+</div>
+
+<h2>04 · 路线对比</h2>
+<div class="tw"><table>
+<tr><th>路线</th><th>做法</th><th>预期</th><th>风险</th><th>结论</th></tr>
+<tr class="rec">
+  <td><span class="tag">A（推荐，本版）</span><br>适配 + 归因可信化 + 跳动归因</td>
+  <td>遮罩项自检停用；注入源码带源码地址；长帧明细补函数名与帧内两段时长；插件自身回调计时；只读的画面跳动归因；样本带宿主版本；日志轮转不再覆盖</td>
+  <td>遮罩项的空转成本归零；报告能说清每个长帧归谁；第一次能量化插件自身开销；能回答画面跳动的来源；三段对比不再缺数据</td>
+  <td>源码地址会改变堆栈文本，T1 那条规则由不生效变为生效；多 4 个被动输入监听；旧日志会比现在更早被预算清理删掉</td>
+  <td class="good">选它：先把尺子校准</td>
+</tr>
+<tr class="drop">
+  <td>B<br>只做适配</td>
+  <td>只加遮罩项自检</td>
+  <td>改动最小，去掉空转</td>
+  <td>归因缺口原样留下，下一版仍然只能猜</td>
+  <td class="dim">不够</td>
+</tr>
+<tr class="drop">
+  <td>C<br>A + 调整合并通知的交付时机（实验）</td>
+  <td>把延迟补发改到对齐帧或空闲时</td>
+  <td>可能让跟随输出时更顺</td>
+  <td>现在的数据分不出补发回调里多少是插件、多少是宿主渲染；没有 A 就改等于猜</td>
+  <td class="dim">等 A 的数据</td>
+</tr>
+<tr class="drop">
+  <td>D<br>A + 利用宿主 4.0.0 的新能力</td>
+  <td>—</td>
+  <td>—</td>
+  <td>4.0.0 没有给插件新的缓解点：遮罩没了、滚动更轻、其余接口没变</td>
+  <td class="dim">没有可做的</td>
+</tr>
+<tr class="drop">
+  <td>E<br>A + 风暴期节流实验（默认关）</td>
+  <td>A 的全部内容，再加一个默认关闭的开关：最近 10 秒里长帧 ≥6 帧时，把通知窗口抬到 300ms（5.8）</td>
+  <td>不改默认行为；装上就能对 3.8 指出的那条路径做 A/B，不用再等一版</td>
+  <td>开启后风暴期里内容更新最多晚 180ms；是否真的更顺要靠 A/B，不保证过线</td>
+  <td class="good">第 7 问；推荐并入</td>
+</tr>
+</table></div>
+<div class="gate">11-25 与 12-01 / 12-02 的补页潮（3.6、3.8）说明：只做归因不会让这个场景变快。两件事需要你定：要不要加「自动补页刹车」（第 5 问，<b>推荐不加</b>：会拦掉非滚动触发的补页，顶部可能空白）；要不要并入「风暴期节流」实验（第 7 问，<b>推荐并入、默认关</b>）。本版默认路径的补页与节流行为都不变。</div>
+
+<h2>05 · 选定方案 A 的完整行为</h2>
+
+<h3>5.1 遮罩项自检停用（不加开关）</h3>
+<div class="tw"><table>
+<tr><th style="width:150px">项</th><th>规则</th></tr>
+<tr><td>现状</td><td>开关开 + 时间线滚动 → 给 <code>&lt;html&gt;</code> 加 <code>data-lagfix-scroll="1"</code>，停滚 180ms 后移除；样式表把消息层的遮罩置空。属性写在根节点上，影响范围是整棵文档树。</td></tr>
+<tr><td>判断什么</td><td>宿主的消息层现在有没有遮罩：读消息层的 <code>maskImage</code>（含 webkit 前缀），不是 <code>none</code> 就是「有」。</td></tr>
+<tr><td>什么时候判断</td><td>第一次收到时间线滚动事件时，在下一帧里判断一次，不在滚动事件处理里读样式。之后每 60 秒最多复核一次；消息层元素换了就重新判断。都放在 <code>requestAnimationFrame</code> 里读，样式本来就要在那一帧重算，不额外强制布局。不新增定时器。</td></tr>
+<tr><td>结果怎么用</td><td>「有」才按原逻辑写属性并挂 180ms 定时器；「无」或「还没判断」都不写属性、不挂定时器。同一次滚动里判断完成后，后续的滚动事件按结果处理。</td></tr>
+<tr><td>4.0.0 / 4.1.2 上的表现</td><td class="good">滚动全程 <code>&lt;html&gt;</code> 上不再出现 <code>data-lagfix-scroll</code>。</td></tr>
+<tr><td>面板</td><td>开关行保留，值不变。说明文字随状态切换：「宿主已移除消息层遮罩，此项自动停用」或「滚动时临时关闭消息层遮罩」。</td></tr>
+<tr><td>样本</td><td>新增 <code>mask</code>：<code>1</code> 有、<code>0</code> 无、<code>null</code> 还没判断 / 暂停 / 自禁用。</td></tr>
+<tr><td>清理</td><td>关开关、<code>__lagfixOff()</code>、自禁用三条路径与 v0.4.5 相同：移除属性、清定时器；在途的复核请求一并取消。</td></tr>
+</table></div>
+
+<h3>5.2 归因可信化（不加开关）</h3>
+<div class="tw"><table>
+<tr><th style="width:170px">改动</th><th>内容</th><th>为什么</th></tr>
+<tr>
+  <td>注入源码带源码地址</td>
+  <td>主进程在注入前给源码末尾拼一行 <code>//# sourceURL=lagfix-observe.js</code>；观测器文件本身不改</td>
+  <td>插件自己的帧在堆栈和长帧明细里带上文件名，不再混在「来源为空」里；T1 那条跳过规则随之生效</td>
+</tr>
+<tr>
+  <td>长帧脚本明细补两个字段</td>
+  <td><code>fn</code>（函数名，截 64）、<code>type</code>（触发类型，截 24）</td>
+  <td>同样是「来源为空」，靠函数名区分 zusage 和宿主片段。仍然不记路径、不记行列</td>
+</tr>
+<tr>
+  <td>长帧补两段时长</td>
+  <td><code>preMs</code>（帧起点到样式 / 布局开始）、<code>renderMs</code>（样式 / 布局开始到帧结束）；取不到为 <code>null</code></td>
+  <td>89 个无脚本长帧现在只有总时长。这两段能分出「卡在样式布局」还是「卡在脚本之外」</td>
+</tr>
+<tr>
+  <td>插件自身回调计时</td>
+  <td><code>lafSetTimeout</code> / <code>lafSetInterval</code> 包一层，同步耗时 ≥16ms 的回调记一条（函数名 + 毫秒），环 10 条；周期汇总 <code>self={count,max}</code></td>
+  <td>量出插件自己到底花了多少。每次回调多两次 <code>performance.now()</code></td>
+</tr>
+<tr>
+  <td>样本带宿主版本</td>
+  <td>主进程读应用版本，写进注入前的前置片段；样本带 <code>host</code></td>
+  <td>宿主升级后，报告能直接看出插件是否还匹配</td>
+</tr>
+</table></div>
+<p class="sub">T1 里「跳过插件自己调度」的规则只看调用栈里第一帧外部调用点（12-03 已核对代码）。源码地址生效后，它只会跳过由观测器文件直接调度的定时器；宿主在补发回调里再登记的定时器，第一帧仍是宿主自己的函数，照常计量，不会出现新的盲区。</p>
+<p>报告新增「长帧构成」一段，把 ≥100ms 的长帧分成四类并排：</p>
+<div class="tw"><table>
+<tr><th>类别</th><th>判定</th><th>含义</th></tr>
+<tr><td>插件补发窗口内</td><td>上下文是 flush 或 notify（现有口径）</td><td>合并通知后延迟补发的那一下</td></tr>
+<tr><td>插件自身回调</td><td>脚本来源是 <code>lagfix-observe.js</code></td><td>再减去 <code>self</code> 记到的回调自身耗时，差值标为「回调之后同一任务里的其它工作」</td></tr>
+<tr><td>第三方</td><td>来源为空且不是插件</td><td>zusage、宿主注入片段</td></tr>
+<tr><td>无脚本帧</td><td>没有 ≥50ms 的脚本</td><td><code>renderMs</code> 占大头标「样式 / 布局」，否则标「脚本之外的任务」</td></tr>
+</table></div>
+<p class="sub">旧样本没有这些字段时按缺失处理，对应类别显示 <code>-</code>，不回退成 0。</p>
+
+<h3>5.3 画面跳动归因（新开关 <code>jumpDiagOn</code>，默认开，只读）</h3>
+<div class="card">
+<b>要回答的问题：</b>你多次提到「卡的时候画面会跳」。跳动可能是宿主补页、测高造成的，也可能是合并通知把几次小步滚动并成一次大步。现在没有任何数据能区分。
+</div>
+<div class="tw"><table>
+<tr><th style="width:110px">项</th><th>规则</th></tr>
+<tr><td>判定</td><td>时间线滚动容器相邻两次 scroll 事件的 <code>scrollTop</code> 相差 ≥120px，且前 200ms 内没有滚轮、触摸、指针或滚动键输入，记一次跳动。</td></tr>
+<tr><td>分类</td><td>按顺序取第一个命中的：<code>follow</code>（当时容器 <code>data-following="true"</code>，即跟随输出被推到底部）→ <code>loadOlder</code>（距最近一次成功补页 ≤500ms）→ <code>bottom</code>（向下且落点距底部不足 8px，对应「回到底部」「跳到某一轮」）→ <code>other</code>。</td></tr>
+<tr><td>记录</td><td>环 10 条 <code>{t, px, kind}</code>；周期汇总 <code>jump={n,max,follow,loadOlder,bottom,other}</code>。</td></tr>
+<tr><td>输入标记</td><td><code>wheel</code>、<code>touchstart</code>、<code>pointerdown</code>、<code>keydown</code> 四个被动监听挂在 document 上，只在内存里判断是不是滚动键，不记录、不上报。</td></tr>
+<tr><td>报告</td><td>「画面跳动」一段，按类别给出次数和最大位移，并与「合并刷新」「翻页降频」「切换回填页」当时的开关状态并排。</td></tr>
+<tr><td>不做</td><td>不改滚动位置、不拦截事件、不新增 rAF 和定时器。</td></tr>
+</table></div>
+
+<h3>5.4 关闭与清理</h3>
+<div class="tw"><table>
+<tr><th>路径</th><th>必须清掉</th></tr>
+<tr><td><code>__lagfixOff()</code></td><td><code>data-lagfix-scroll</code>、遮罩项定时器与复核请求、四个输入监听、自身计时环、跳动环与汇总、风暴期时间环与计数、<code>mask</code> / <code>self</code> / <code>jump</code> / <code>nav</code> / <code>storm</code> 输出</td></tr>
+<tr><td>observer 自禁用</td><td>同上</td></tr>
+<tr><td>暂停观测</td><td>移除全部监听；<code>mask</code> / <code>self</code> / <code>jump</code> / <code>nav</code> 为 <code>null</code>，风暴期时间环清空</td></tr>
+<tr><td>关 <code>jumpDiagOn</code></td><td>四个输入监听、跳动环与汇总；<code>jump=null</code></td></tr>
+<tr><td>关 <code>stormGuardOn</code>（若纳入）</td><td>时间环与计数；下一条通知立即按原窗口处理，已在途的补发不提前也不延后</td></tr>
+<tr><td>关 <code>maskOffOnScroll</code></td><td>与 v0.4.5 相同</td></tr>
+</table></div>
+
+<h3>5.5 日志轮转不再覆盖（不加开关）</h3>
+<div class="tw"><table>
+<tr><th style="width:150px">项</th><th>规则</th></tr>
+<tr><td>现状</td><td>当前文件超过 5MB 时改名为 <code>.1</code>，已有的 <code>.1</code> 被覆盖。每天只留得到最后约 3 小时（3.5）。</td></tr>
+<tr><td>改法</td><td>轮转时改名为<b>下一个还不存在的序号</b>（<code>.1</code>、<code>.2</code>……），不覆盖任何已有文件。序号排到 <code>.999</code> 仍被占用时不再轮转，继续写当前文件，并写一条运行日志。</td></tr>
+<tr><td>删除</td><td class="good">没有新增删除路径。</td></tr>
+<tr><td>谁来删</td><td>仍然只有现有的两套清理：预算清理（超限删最旧、最小 10 分钟、删前 <code>lstat</code> 复核、活动文件不删）和 14 天清理。这两段代码不改；多代归档的名字本来就在它们的白名单里。</td></tr>
+<tr><td>效果</td><td>50MB 预算下，留存变成「最近大约半天（13–15 小时）的连续数据」，不再是一天天的尾段。</td></tr>
+<tr><td>代价</td><td class="bad">旧数据会比现在更早被预算清理删掉。现在每天的尾段都还在（11-26 到 12-03 共约 54MB）；改完之后只留得到大约 14 小时以前，最早的几天会最先被删。</td></tr>
+<tr><td>想留更久</td><td>在面板把上限从 50MB 调到 100MB，就是大约一整天。调大只会少删；<b>调小会立刻删除最旧的归档，而且不可恢复</b>。</td></tr>
+<tr><td>报告</td><td>读取时按每条样本的时间戳排序，不按文件名顺序（<code>.10</code> 会排在 <code>.2</code> 前面）。</td></tr>
+<tr><td>面板</td><td>维护页的「当前 / 上限」不变。</td></tr>
+<tr><td>回滚</td><td>装回 v0.4.5 即恢复只留 <code>.1</code>。已经生成的多代归档照常被预算清理按最旧删除。</td></tr>
+</table></div>
+
+<h3>5.6 报告新增「自动补页」段（只读，不改行为）</h3>
+<div class="tw"><table>
+<tr><th style="width:150px">项</th><th>规则</th></tr>
+<tr><td>数据来源</td><td>现有样本里的 <code>loadOlderDetail</code>（最近 10 条，字段 <code>t / ms / ok / rowsBefore / rowsAfter / trigger</code>）。不改 observer、不加字段、不加开关。</td></tr>
+<tr><td>去重</td><td>按 <code>t</code> 去重——明细环会随后续样本重发，不去重会把次数算成两三倍。</td></tr>
+<tr><td>分类</td><td>滚动触发（<code>scroll</code>）、初始（<code>initial</code>）、非滚动（<code>unknown</code>）三类，分别给次数、加载行数、总耗时、中位、最长。</td></tr>
+<tr><td>同段并列</td><td>该时段的 DOM 峰值、≥100ms 长帧数、长任务数、当时的会话 sid 与窗口行数。</td></tr>
+<tr><td>输出状态</td><td>报告判断「是否在输出」时，除了宿主提交（<code>commitRate&gt;0</code>），再加上「可见会话的 DOM 连续两次采集在增长」。正在生成的一轮不走投影序号，只看 <code>commitRate</code> 会把输出中的时段标成空闲（见 3.6 末尾）。只改报告的分组和文字，不改样本。</td></tr>
+<tr><td>提示</td><td>明细环只留 10 条，密集爆发时会丢记录：报告要标明「本段为下界」，不回退成 0。</td></tr>
+<tr><td>不改</td><td>不改 <code>loadOlder</code> 的触发、页大小、返回值；不跳过、不合并、不缓存。</td></tr>
+</table></div>
+
+<h3>5.7 左栏只读观测（可选，取决于第 6 问；并入 <code>jumpDiagOn</code>）</h3>
+<div class="tw"><table>
+<tr><th style="width:150px">项</th><th>规则</th></tr>
+<tr><td>读什么</td><td>每次采集（3 秒）读一次 <code>[data-task-item-key]</code> 的 DOM 顺序、左栏滚动容器的 <code>scrollTop</code>；不读标题、不读项目名。</td></tr>
+<tr><td>记什么</td><td><code>nav={reorder, moved, scrollJump, maxPx}</code>：顺序与上次不同的次数、错位的位置数、滚动跳变次数与最大位移。环 10 条 <code>{t, moved, px}</code>，不含 key 原文。</td></tr>
+<tr><td>怎么判</td><td>顺序变化但 <code>scrollTop</code> 没变 → 排序；<code>scrollTop</code> 大幅变化且顺序也变 → 测高 / 虚拟化。和当时的 <code>frames</code>、输出状态并排。</td></tr>
+<tr><td>成本</td><td>每次采集一次 <code>querySelectorAll</code>（虚拟列表只挂几十行）+ 一次数组比较；不新增监听器 / 定时器 / rAF。</td></tr>
+<tr><td>不做</td><td>不改排序、不改 CSS、不冻结顺序、不拦截滚动；关 <code>jumpDiagOn</code> / 暂停 / 自禁用 / <code>__lagfixOff()</code> 时输出 <code>null</code> 并清环。</td></tr>
+</table></div>
+
+<h3>5.8 风暴期节流（可选，取决于第 7 问；实验开关 <code>stormGuardOn</code>，默认关）</h3>
+<div class="card">
+<b>要解决的问题：</b>3.8 指出，每次渲染要 150 – 250ms 的时候，插件仍然每 120ms 放一次通知，长帧一帧接一帧。现有的自适应看的是帧间隔 P95，长帧是少数帧，够不到门槛。本项只在「长帧密集」时把窗口抬到 300ms，让宿主少渲染几次。
+</div>
+<div class="tw"><table>
+<tr><th style="width:150px">项</th><th>规则</th></tr>
+<tr><td>判定</td><td>维护一个最近 10 秒的长帧时间戳环（≥100ms，数据来自现有的长帧观测器）：环内 ≥6 帧进入风暴期；降到 &lt;3 帧退出。两侧留缓冲，避免在边界上反复切换。</td></tr>
+<tr><td>风暴期内</td><td>通知窗口取 <code>max(原窗口, 300ms)</code>。300ms 是现有自适应已经用着的最高一档，不新增更高的档位。仍然合并后只调用一次，不跳过、不丢弃通知。</td></tr>
+<tr><td>退出</td><td>退出风暴期后，下一条通知就按原窗口处理，不拖尾。</td></tr>
+<tr><td>数据来源</td><td>只复用长帧观测器已有的回调：每帧多压一个时间戳、多一次长度比较。不新增监听器、定时器、rAF 或 PerformanceObserver。<code>lafDiagOn</code> 关闭时本项不生效。</td></tr>
+<tr><td>样本</td><td><code>storm={on,active,hits}</code>：<code>active</code> 是采样当时是否在风暴期，<code>hits</code> 是进入风暴期的次数（随包装器生命周期清零）。</td></tr>
+<tr><td>报告</td><td>「节流窗口」一段：各窗口档位（120 / 200 / 250 / 300 / 400ms）的样本数与对应的长帧率；风暴期命中次数与占用时长；与当时的 DOM、补页次数并排。</td></tr>
+<tr><td>清理</td><td>关开关、暂停、自禁用、<code>__lagfixOff()</code> 都清空时间环与计数，<code>storm=null</code>。</td></tr>
+<tr><td>不做</td><td>不改默认窗口 120ms，不改现有自适应规则，不改补页、滚动位置和任何渲染内容。</td></tr>
+</table></div>
+<div class="gate"><b>A / B 门槛（不过线就永久默认关闭，并如实标注）：</b>同一会话、同一段历史、同样的输出与滚动路径，关 → 开 → 关至少 3 轮。长帧数或长帧总时长下降 ≥20%；帧 P95 不退化 &gt;10%；顶部空白 ≤300ms、锚点漂移 ≤48px；内容出现时刻的中位延迟增加 ≤200ms。<br><b>代价：</b>风暴期里内容更新最多晚 180ms（120 → 300ms），跟随时步子更大。风暴期之外没有任何变化。</div>
+
+<h2>06 · 安全边界与回滚</h2>
+<ul>
+  <li>源码地址只改变堆栈文本和 DevTools 里的分组，不改变执行。回滚就是去掉主进程拼的那一行。</li>
+  <li>遮罩自检只读消息层的两个样式值。关掉开关就回到 v0.4.5 的「不写属性」。</li>
+  <li>跳动归因只读 <code>scrollTop</code> 和 <code>data-following</code> 的值，不读 <code>data-goal-objective</code> 这类宿主写进 DOM 的正文属性。左栏观测只读 <code>data-task-item-key</code> 的顺序和 <code>scrollTop</code>，不读标题、项目名或任何文本。</li>
+  <li>不改任何缓解项的行为、默认值、门槛。5.8 是默认关闭的实验：开着时也只是把通知窗口从 120ms 抬到 300ms，不跳过、不丢弃通知；关掉就回到 v0.4.5。</li>
+  <li>日志轮转只改名、不删除。预算清理和 14 天清理的代码一行不改，仍然只碰本插件自己的日志名。</li>
+  <li>不读 <code>db.sqlite</code>、不读会话正文、不开 CDP、不联网。新字段只有数值、函数名和版本号。</li>
+</ul>
+
+<h2>07 · 验收</h2>
+<div class="gate">
+<b>本版验收的是「适配正确、归因可信」，不是「变快」。</b>不设性能过线门槛；唯一的性能断言是遮罩项：4.0.0 / 4.1.2 上滚动全程不出现 <code>data-lagfix-scroll</code>。
+</div>
+<div class="tw"><table>
+<tr><th>层</th><th>必须验证</th></tr>
+<tr>
+  <td>observer 冒烟</td>
+  <td>消息层有 / 无 / 未判断三种夹具下 <code>mask</code> 与属性的生灭；首次判断不在滚动事件处理里执行；60 秒复核不新增定时器；长帧明细的 <code>fn</code> / <code>type</code> / <code>preMs</code> / <code>renderMs</code> 及取不到时为 <code>null</code>；自身计时只记 ≥16ms；跳动的四类判定、200ms 输入窗口、120px 阈值两侧；左栏顺序变化与滚动跳变（若纳入）；四条关闭路径的清理；风暴期的 10 秒环、6 帧进 / 3 帧出的阈值两侧、风暴期内窗口为 300ms、关闭后立即恢复（若纳入）</td>
+</tr>
+<tr>
+  <td>报告</td>
+  <td>四类长帧构成；旧样本显示 <code>-</code>；<code>self</code> 与长帧对不上时的提示；跳动按类别汇总；宿主版本缺失；自动补页段的三类聚合、按 <code>t</code> 去重、下界提示、旧样本无明细显示 <code>-</code>；左栏段的顺序变化 / 滚动跳变 / 旧样本无字段；输出状态按 DOM 增长修正；节流窗口段（若纳入）</td>
+</tr>
+<tr>
+  <td>主进程</td>
+  <td>注入源码以源码地址行结尾；前置片段带宿主版本；读版本失败不影响注入</td>
+</tr>
+<tr>
+  <td>主进程日志</td>
+  <td>第二次轮转生成 <code>.2</code> 时 <code>.1</code> 原样保留；序号排满时不覆盖、继续写当前文件；预算清理按最旧删除多代归档，今天的当前文件不删。全部用假盘，不写真实目录</td>
+</tr>
+<tr>
+  <td>实机</td>
+  <td>长帧明细里出现 <code>lagfix-observe.js</code>；4.1.2 上滚动前后 <code>&lt;html&gt;</code> 没有 <code>data-lagfix-scroll</code>；面板说明文字显示「自动停用」；复现一次画面跳动后，报告能给出类别；（若纳入 5.8）按门槛完成关 → 开 → 关 3 轮 A/B</td>
+</tr>
+<tr>
+  <td>开销</td>
+  <td>无新增 ≥50ms 长任务；样本体积增加不超过约 120 字节；每次滚动只多一次数值比较；风暴期判定在每帧长帧上只多一次时间戳比较（若纳入）</td>
+</tr>
+<tr>
+  <td>回归</td>
+  <td>现有全部测试通过；翻页降频、轮次内容可见性、面板期合并、切换回填页与合并通知的行为不变</td>
+</tr>
+</table></div>
+<p class="sub">如果实机上 Electron 不给注入脚本套源码地址，长帧明细里不会出现 <code>lagfix-observe.js</code>。这时改用 <code>fn</code> 区分，并在发布说明里如实写明。</p>
+
+<h2>08 · 实现与交付清单</h2>
+<div class="tw"><table>
+<tr><th>文件</th><th>改动</th></tr>
+<tr><td><code>lagfix-observe.js</code></td><td>遮罩自检；长帧明细字段；自身回调计时；跳动归因（含可选的左栏只读观测）；风暴期节流（若纳入）；样本 <code>mask</code> / <code>self</code> / <code>jump</code> / <code>nav</code> / <code>storm</code> / <code>host</code>；面板遮罩行文案与新开关行</td></tr>
+<tr><td><code>lagfix-main.cjs</code></td><td>注入源码尾部拼源码地址；前置片段写宿主版本；轮转目标改为下一个空闲序号</td></tr>
+<tr><td><code>lagfix_report.py</code></td><td>「长帧构成」「画面跳动」「自动补页」三段，以及可选的「节流窗口」一段；输出状态按 DOM 增长修正；宿主版本；遮罩项状态；样本按时间戳排序</td></tr>
+<tr><td><code>tests/observe_smoke.mjs</code></td><td>见「验收」的 observer 冒烟一行</td></tr>
+<tr><td><code>tests/report_session_diag.py</code></td><td>四类构成、旧样本、跳动汇总、输出状态修正、节流窗口段</td></tr>
+<tr><td><code>tests/log_budget.mjs</code></td><td>多代轮转不覆盖；序号排满；预算清理删最旧归档、不删活动文件</td></tr>
+<tr><td>文档</td><td><code>docs/specs/v0.4.6-host-4.0-contract.md</code>、<code>docs/releases/v0.4.6.md</code>、AGENTS 第 5 节契约表补 4.0.0 / 4.1.2 的变化、AGENTS 第 9 节与 README 日志清理一节的留存说明、README 版本与路线图</td></tr>
+<tr><td>版本八处</td><td>plugin.json / marketplace.json / install.py / hooks.json / README / observer 面板底部 / release / spec</td></tr>
+</table></div>
+
+<h2>09 · 明确不做</h2>
+<ul>
+  <li><b>不改翻页降频、轮次内容可见性、面板期合并、切换回填页的行为和默认值。</b>你目前把这四项都开着；它们的 A/B 是在旧宿主上做的，装上 v0.4.6 后按原门槛重跑一遍是流程项，不是代码改动。</li>
+  <li><b>不改默认路径的合并通知交付时机。</b>5.8 的风暴期节流是默认关闭的实验，开不开由你决定；默认行为与 v0.4.5 相同。</li>
+  <li><b>不处理宿主的标注标记层、分享弹层、正在生成的一轮。</b></li>
+  <li><b>不动 zusage。</b>统计行开关和跳动单独提 issue。lagfix 不替它节流、不改它的定时器，也不替它背书或开脱：3.4 里两个嫌疑分不开，就写分不开。</li>
+  <li><b>不压缩样本体积。</b>每条样本里设置快照约占五分之一，可以改成变化时才发。这会动日志格式和报告，留给后续版本。</li>
+  <li><b>不做补页刹车，也不改 <code>loadOlder</code> 的触发、页大小和门槛。</b>3.6 的数据够说明问题，但拦掉非滚动触发的补页会让顶部空白，甚至触发宿主重试；这必须单独拍板（第 5 问）。O3 / O9 的行为和默认值本版一律不动。</li>
+  <li><b>不改 O9 切换回填页的 120 行与 30 秒窗口。</b>3.8 显示切换后平均每次只补 66 – 75 行，120 行只覆盖了一小部分调用；要不要放宽（比如窗口内统一用协议上限 200 行）留到下一版，先用 5.6 的只读数据看清楚。</li>
+  <li><b>不改 T1 的 50ms 门槛。</b>长帧明细补上函数名之后，T1 的盲区由长帧明细补；改门槛会让重负载时的日志再涨一截。</li>
+  <li><b>不新增缓解项；不折叠 / 隐藏内容；不改消息、会话、工具结果；不读 <code>db.sqlite</code>；不开 CDP；不联网。</b></li>
+</ul>
+
+<h2>10 · 请拍板</h2>
+<div class="q">
+<b>推荐 A（12-03 复核后仍成立，补一处修订、加一个可选项）：</b>遮罩项自检停用 + 归因可信化 + 只读的画面跳动归因 + 日志轮转不覆盖。四件事都不改缓解项的行为。12-01 / 12-02 的日志没有推翻其中任何一项，反而把归因缺口的数字坐实了（542 / 542 条脚本来源为空）。<br><br>
+需要你定的七点：
+<ol>
+  <li>版本号用 <b>v0.4.6</b> 可以吗？</li>
+  <li>画面跳动归因放本版（推荐：这块数据现在是空的，越早开始记越好）还是下一版？</li>
+  <li>遮罩项用「自检停用」（推荐：4.1.2 上仍然没有遮罩；旧宿主上仍然可用，你不用手动改设置）还是像补页批量那样直接删除？</li>
+  <li>日志轮转改成不覆盖（推荐：三段对比不再缺数据；代价是 50MB 只留得到大约 14 小时以前，最早的几天会最先被删；想留一整天就把上限调到 100MB）还是保持现状？</li>
+  <li>自动补页刹车要不要在本版加？（推荐：<b>不加</b>——会拦掉非滚动触发的补页，顶部可能空白或触发宿主重试；12-01 / 12-02 的数据只够说明问题，不够支持动它）</li>
+  <li>左栏跳动要不要纳入本版的只读观测（5.7，并入 <code>jumpDiagOn</code>）？（推荐：<b>纳入</b>——成本是一次 <code>querySelectorAll</code>，能分清是排序还是测高；它只能确认机制，不会让跳动消失）</li>
+  <li><b>新增：</b>「风暴期节流」实验（5.8）要不要并入本版？（推荐：<b>并入、默认关</b>——这是 12-01 / 12-02 数据指向最明确的优化点：长帧密集时 79% 的窗口仍是 120ms；默认关闭，所以不影响任何人；装上就能直接做 A/B，不用再等一版。代价是本版多一个开关和一段报告）</li>
+</ol>
+回复「按推荐」或给出调整；确认后我再写规格、开 <code>feat/*</code> 分支实现。
+</div>
+
+<footer>
+  v0.4.6 拍板页 · 行为变化只有两处：遮罩项自检停用、日志轮转不再覆盖 · 其余只读 · 数据源仅本机 <code>~/.zcode/zcode-lagfix/</code> 与安装版 app.asar 的只读核对 · 11-25 复查：补页潮与 zusage 无关 · 12-03 复核：宿主 4.1.2，补 12-01 / 12-02 日志；5.8 为可选的默认关闭实验
+</footer>
+
+</div>
+</body>
+</html>

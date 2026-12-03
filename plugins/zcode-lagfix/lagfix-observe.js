@@ -1,5 +1,19 @@
 /**
- * zcode-lagfix renderer 观测脚本 v0.4.5
+ * zcode-lagfix renderer 观测脚本 v0.4.6
+ *
+ * v0.4.6（宿主 4.x 适配与归因可信化）：
+ *   - 遮罩项自检停用：首次时间线滚动后在下一帧读一次消息层的 mask-image；没有遮罩
+ *     就不再写 data-lagfix-scroll、不挂 180ms 定时器。样本带 mask（1 有 / 0 无 / null）。
+ *   - 归因可信化：长帧明细补 fn/type/preMs/renderMs；插件自身回调（lafSetTimeout /
+ *     lafSetInterval）同步耗时 ≥16ms 记入 self 环；样本带宿主版本 host。源码地址
+ *     //# sourceURL=lagfix-observe.js 由主进程在注入时拼接，观测器文件本身不改。
+ *   - 画面跳动归因 jumpDiagOn（默认开，只读）：相邻两次 scroll 的 scrollTop 相差
+ *     ≥120px 且前 200ms 没有输入 → 记一次，分 follow/loadOlder/bottom/other；
+ *     同时每次采集只读一次左栏条目顺序与滚动位置（nav）。四个被动输入监听只写
+ *     一个内存时间戳，不记录、不上报输入内容。
+ *   - 风暴期节流 stormGuardOn（实验，默认关）：最近 10 秒 ≥6 帧 ≥100ms 长帧时
+ *     通知窗口取 max(原窗口, 300ms)，<3 帧退出；只复用 LoAF 观察器回调。
+ *   - 关开关 / 暂停 / 自禁用 / __lagfixOff 四条路径都清掉新增的监听、环与计数。
  *
  * v0.4.5（浏览器面板与回前台归因，只读）：
  *   - 正常样本新增 focus（document.hasFocus()）与 webview（当前选中的内置浏览器
@@ -226,7 +240,7 @@
   var REFOCUS_WINDOW_MS = 800;     // 回前台帧窗口
   var PANE_SWITCH_DEDUPE_MS = 150; // aria-hidden 与 class 双信号去重
   var REFOCUS_DEDUPE_MS = 500;     // visibilitychange 与 focus 双信号去重
-  var VERSION = "0.4.5";
+  var VERSION = "0.4.6";
   var ERR_LIMIT = 50;
   var OVERLAY_ID = "lagfix-overlay-badge";
   // v0.3.7：更新检查结果的跨窗口缓存 + 自动检查间隔。
@@ -245,6 +259,30 @@
   var TIMER_DIAG_MIN_MS = 50;
   var TIMER_DETAIL_MAX = 10;
   var TIMER_INVOKER_MAX = 120;
+  // v0.4.6 5.1：遮罩项自检。宿主 4.x 的消息层已经没有遮罩，开关开着也不再写属性。
+  var MASK_RECHECK_MS = 60000;     // 判断结果的有效期；只在滚动/面板重建时顺带复核，不新增定时器
+  // v0.4.6：判断不出（找不到消息层、读不到样式）时的重试间隔。不能沿用 60 秒：面板重建时
+  // 还没有时间线 → 判断不出，之后用户打开会话滚动，旧宿主的遮罩项会静默失效一分钟。
+  var MASK_RETRY_MS = 1000;
+  var MESSAGE_LAYER_SEL = '[data-v4-timeline-message-layer="true"]';
+  // v0.4.6 5.2：插件自身回调计时（函数名 + 毫秒，环 10 条）。
+  var SELF_MIN_MS = 16;
+  var SELF_RING_MAX = 10;
+  // v0.4.6 5.3：画面跳动归因（只读，默认开）。
+  var JUMP_MIN_PX = 120;           // 相邻两次 scroll 事件的 scrollTop 差
+  var JUMP_INPUT_MS = 200;         // 这段时间内有过输入就不算跳动
+  var JUMP_LOADOLDER_MS = 500;     // 距最近一次成功补页完成
+  var JUMP_BOTTOM_PX = 8;          // 落点距底部不足这个值算「回到底部」（与宿主同口径）
+  var JUMP_RING_MAX = 10;
+  // v0.4.6 5.7：左栏只读观测，并入 jumpDiagOn。
+  var NAV_ITEM_SEL = "[data-task-item-key]";
+  var NAV_SCROLL_JUMP_PX = 32;     // 左栏一行的高度
+  var NAV_RING_MAX = 10;
+  // v0.4.6 5.8：风暴期节流（实验，默认关）。
+  var STORM_WINDOW_MS = 10000;
+  var STORM_ENTER = 6;             // 10 秒环内长帧数达到它进入风暴期
+  var STORM_EXIT = 3;              // 降到它以下退出；两侧留缓冲避免边界抖动
+  var STORM_FLOOR_MS = 300;        // 与自适应的最高一档相同，不新增更高档位
 
   var DEFAULTS = {
     observe: true,      // 观测开关
@@ -281,6 +319,10 @@
     switchBackfillPageOn: false,
     // v0.3.7 自动检查更新（默认关；开启后 24h 内最多一次，只查 GitHub Releases）
     autoUpdateCheckOn: false,
+    // v0.4.6 画面跳动归因（只读；含左栏只读观测）
+    jumpDiagOn: true,
+    // v0.4.6 风暴期节流（实验；长帧密集时把通知窗口抬到 300ms）
+    stormGuardOn: false,
     logMaxMB: 50,       // 观测日志总预算（MB），超过自动删最旧
     warnMs: 50,         // 帧 P95 黄阈值
     badMs: 100,         // 帧 P95 红阈值
@@ -330,6 +372,9 @@
     // v0.4.4：切换回填大页实验（只接受布尔值）。
     if (typeof o.switchBackfillPageOn === "boolean") s.switchBackfillPageOn = o.switchBackfillPageOn;
     if (typeof o.autoUpdateCheckOn === "boolean") s.autoUpdateCheckOn = o.autoUpdateCheckOn;
+    // v0.4.6：两项独立开关，只接受布尔值。
+    if (typeof o.jumpDiagOn === "boolean") s.jumpDiagOn = o.jumpDiagOn;
+    if (typeof o.stormGuardOn === "boolean") s.stormGuardOn = o.stormGuardOn;
     if (o.logMaxMB != null) s.logMaxMB = clampNum(o.logMaxMB, 5, 1000, DEFAULTS.logMaxMB);
     if (o.warnMs != null) s.warnMs = clampNum(o.warnMs, 1, 5000, DEFAULTS.warnMs);
     if (o.badMs != null) s.badMs = clampNum(o.badMs, 2, 10000, DEFAULTS.badMs);
@@ -499,6 +544,73 @@
   var timerProbe = null;      // { active, timeout, interval, wrappedTimeout, wrappedInterval, ... }
   var timerLost = false;      // v0.4.2：宿主替换/包裹全局定时器后 probe 失配
   var timerEpoch = 0;         // v0.4.2：明细代际；resetTimerStats() 时递增
+
+  // ---- v0.4.6 ----
+  // 5.1 遮罩项自检：-1 未判断 / 0 无 / 1 有。结果只在内存；元素不在文档里或
+  // 超过 60s 才在下一帧重新判断，不新增定时器。
+  var maskState = -1;
+  var maskCheckedAt = 0;      // performance.now()，0 = 还没判断过
+  var maskEl = null;          // 上次判断的消息层元素
+  var maskRaf = 0;            // 在途的判断请求（0 = 没有）
+  // 5.2 插件自身回调计时：环与周期计数。
+  var selfRing = [];          // [{t, ms, fn}]
+  var selfVersion = 0;        // 每次追加/清空 +1，用于「未变化发 []」
+  var lastSelfVersion = -1;
+  var selfCount = 0;
+  var selfMax = 0;
+  // 5.3 画面跳动归因。
+  var lastInputAt = 0;        // performance.now()；四个输入监听只写这一个时间戳
+  var jumpRing = [];          // [{t, px, kind}]
+  var jumpVersion = 0;
+  var lastJumpVersion = -1;
+  var jumpStat = { n: 0, max: 0, follow: 0, loadOlder: 0, bottom: 0, other: 0 };
+  // scrollTop 基线，按滚动容器各记一份：只在同一个容器内比较，分屏时两个容器
+  // 交错滚动也互不干扰（单份基线会被对方的滚动事件冲掉，分屏下永远比较不了）。
+  var jumpLast = new WeakMap();
+  var lastLoadOlderOkAt = 0;  // performance.now()；成功补页完成时刻
+  // 5.7 左栏只读观测。
+  var navRing = [];           // [{t, moved, px}]，不含 key 原文
+  var navVersion = 0;
+  var lastNavVersion = -1;
+  var navStat = { reorder: 0, moved: 0, scrollJump: 0, maxPx: 0 };
+  var navOrder = null;        // 上次采集的 key 顺序，只在内存里比较
+  var navScroller = null;
+  var navScrollTop = null;
+  // 5.8 风暴期节流。
+  var stormRing = [];         // 最近 10 秒 ≥100ms 长帧的时间戳（performance.now()）
+  var stormActive = false;
+  var stormHits = 0;
+
+  function resetSelf() {
+    selfRing.length = 0;
+    selfVersion++;
+    lastSelfVersion = -1;
+    selfCount = 0;
+    selfMax = 0;
+  }
+  function resetJump() {
+    jumpRing.length = 0;
+    jumpVersion++;
+    lastJumpVersion = -1;
+    jumpStat = { n: 0, max: 0, follow: 0, loadOlder: 0, bottom: 0, other: 0 };
+    jumpLast = new WeakMap();          // 换一张新表 = 所有容器的基线一并清掉
+    lastInputAt = 0;
+    lastLoadOlderOkAt = 0;             // 补页时刻随基线一起清，否则重新开启后 500ms 内会误归「紧跟补页」
+  }
+  function resetNav() {
+    navRing.length = 0;
+    navVersion++;
+    lastNavVersion = -1;
+    navStat = { reorder: 0, moved: 0, scrollJump: 0, maxPx: 0 };
+    navOrder = null;
+    navScroller = null;
+    navScrollTop = null;
+  }
+  function resetStorm() {
+    stormRing.length = 0;
+    stormActive = false;
+    stormHits = 0;
+  }
 
   function resetLafCtx() {
     lastNotifyAt = 0;
@@ -798,13 +910,50 @@
 
   // v0.4.0 T1：插件自己的定时器一律走宿主原始实现，避免观测器测量自己。
   // v0.4.2：只有 probe 仍有效时才绕行；失配后使用宿主当前实现，尊重替换。
+  // v0.4.6：回调多包一层自身计时（同步耗时 ≥16ms 记一条），只量自己、不改时机。
+  // 经这两个入口调度的回调一律用具名函数表达式（throttledFlush、watchdogTick…）：
+  // self 明细与长帧明细只记函数名，匿名列出来全是 anonymous，报告就没法按回调区分。
+  function selfWanted() {
+    return settings.observe && !state.dead;
+  }
+  function recordSelf(fn, t0) {
+    try {
+      // 暂停期间不累计：恢复后的首个样本不能带着暂停期的计数。
+      if (!selfWanted()) return;
+      var ms = performance.now() - t0;
+      if (!(ms >= SELF_MIN_MS)) return;
+      var r = Math.round(ms);
+      selfCount++;
+      if (r > selfMax) selfMax = r;
+      selfRing.push({ t: Date.now(), ms: r, fn: timerSrcOf(fn) });
+      if (selfRing.length > SELF_RING_MAX) selfRing.shift();
+      selfVersion++;
+    } catch (e) {}
+  }
+  function selfWrap(fn) {
+    var wrapped = function () {
+      // 暂停/自禁用时直接执行：常驻的角标定时器是开机时包的，暂停期间连时间都不取。
+      if (!selfWanted()) return fn.apply(this, arguments);
+      var t0 = performance.now();
+      try { return fn.apply(this, arguments); }
+      finally { recordSelf(fn, t0); }
+    };
+    // 函数名沿用原回调：长帧/定时器明细里的名字不因包装而变成包装函数名。
+    try {
+      var nm = "";
+      try { nm = fn.name ? String(fn.name) : ""; } catch (e) {}
+      Object.defineProperty(wrapped, "name", { value: nm, configurable: true });
+    } catch (e) {}
+    return wrapped;
+  }
   function lafSetTimeout(fn, ms) {
     var raw = timerProbeLive(timerProbe) ? timerProbe.timeout : window.setTimeout;
-    return raw.call(window, fn, ms);
+    // 回调不是函数（字符串等）时原样放行。
+    return raw.call(window, typeof fn === "function" ? selfWrap(fn) : fn, ms);
   }
   function lafSetInterval(fn, ms) {
     var raw = timerProbeLive(timerProbe) ? timerProbe.interval : window.setInterval;
-    return raw.call(window, fn, ms);
+    return raw.call(window, typeof fn === "function" ? selfWrap(fn) : fn, ms);
   }
 
   // 长帧归因可用的上下文时间戳：父开关/观测/自禁用任一不满足就不更新。
@@ -949,7 +1098,7 @@
       if (root) root.setAttribute("data-lagfix-pane-switch", "1");
     } catch (e) {}
     if (paneGuardTimer) { clearTimeout(paneGuardTimer); paneGuardTimer = null; }
-    paneGuardTimer = lafSetTimeout(function () {
+    paneGuardTimer = lafSetTimeout(function paneGuardEnd() {
       paneGuardTimer = null;
       paneGuardUntil = 0;
       try {
@@ -1122,7 +1271,7 @@
         // 不再在 visibilitychange 里同步遍历所有 flusher：先让窗口完成恢复/首帧，
         // 120ms 后把所有 pending 合并到同一任务里补发一次。
         if (!refocusFlushTimer) {
-          refocusFlushTimer = lafSetTimeout(function () {
+          refocusFlushTimer = lafSetTimeout(function refocusFlushFire() {
             refocusFlushTimer = null;
             flushBackgroundNow();
           }, REFOCUS_DELAY_MS);
@@ -1341,6 +1490,15 @@
     settings.switchBackfillPageOn = false;
     switchBackfillAt = 0;
     switchPageStats = null;
+    // v0.4.6：遮罩判断请求、四个输入监听、自身计时/跳动/左栏/风暴期的环与计数。
+    // 风暴期节流同为实验项，内存里一并关掉（不落盘）。
+    settings.stormGuardOn = false;
+    try { resetMaskProbe(); } catch (e) {}
+    try { setJumpInputListeners(false); } catch (e) {}
+    resetSelf();
+    resetJump();
+    resetNav();
+    resetStorm();
     try { syncCvAttr(); } catch (e) {}
     inputRing.length = 0;
     scrollEvents = 0;
@@ -1557,12 +1715,41 @@
       return (i >= 0 ? s.slice(i + 1) : s).slice(0, 64);
     } catch (e) { return ""; }
   }
+  // ---- v0.4.6 5.8：风暴期节流（实验，默认关）----
+  // 数据只来自上面的 LoAF 观察器回调：不新增监听器、定时器、rAF 或 PerformanceObserver。
+  // 进入/退出在三个时点评估：压入新时间戳、每次计算通知窗口、每次采集。
+  function stormWanted() {
+    return !!(settings.stormGuardOn && settings.lafDiagOn && settings.observe && !state.dead);
+  }
+  function stormPrune(now) {
+    var cut = now - STORM_WINDOW_MS;
+    var n = 0;
+    while (n < stormRing.length && stormRing[n] < cut) n++;
+    if (n) stormRing.splice(0, n);
+    // 两侧留缓冲：≥6 帧进入、<3 帧退出，避免在边界上反复切换。
+    if (!stormActive) {
+      if (stormRing.length >= STORM_ENTER) {
+        stormActive = true;
+        stormHits++;
+      }
+    } else if (stormRing.length < STORM_EXIT) {
+      stormActive = false;
+    }
+  }
+  function noteStormFrame() {
+    var now = performance.now();
+    stormRing.push(now);
+    stormPrune(now);
+  }
+
   function recordLafDetail(entry) {
     var scripts = [];
     // forcedStyleAndLayoutDuration 在**脚本条目**上（PerformanceScriptTiming），
     // 帧对象（PerformanceLongAnimationFrameTiming）没有这个属性——读帧级会恒为 0。
     // 这里对所有脚本求和（截断 top5 之前），得到该帧的强制布局/样式总时长。
     var forcedMs = 0;
+    // v0.4.6：最贵脚本的函数名/触发类型。来源为空时靠它们区分 zusage、宿主片段与本插件。
+    var top = null;
     try {
       var src = entry.scripts;
       if (src && src.length) {
@@ -1570,6 +1757,7 @@
           var sc = src[i];
           if (!sc || typeof sc !== "object") continue;
           forcedMs += Number(sc.forcedStyleAndLayoutDuration) || 0;
+          if (!top || (Number(sc.duration) || 0) > (Number(top.duration) || 0)) top = sc;
           scripts.push({
             src: lafBaseName(sc.sourceURL),
             invoker: String(sc.invoker || "").slice(0, 120),
@@ -1580,13 +1768,29 @@
         scripts.sort(function (a, b) { return b.ms - a.ms; });
         if (scripts.length > 5) scripts.length = 5;
       }
-    } catch (e) { scripts = []; }
+    } catch (e) { scripts = []; top = null; }
     var rec = {
       t: Date.now(),
       ms: Math.round(entry.duration || 0),
       styleMs: Math.round(forcedMs),
       scripts: scripts,
+      // v0.4.6：函数名截 64、触发类型截 24；没有脚本或读不到为 null，不记路径与行列。
+      fn: top && top.sourceFunctionName != null
+        ? String(top.sourceFunctionName).slice(0, 64) : null,
+      type: top && top.invokerType != null
+        ? String(top.invokerType).slice(0, 24) : null,
+      // v0.4.6：帧起点→样式/布局开始、样式/布局开始→帧结束。
+      // styleAndLayoutStart 缺失、≤0 或晚于帧结束时都是 null（不猜）。
+      preMs: null,
+      renderMs: null,
     };
+    var fStart = Number(entry.startTime) || 0;
+    var fDur = Number(entry.duration) || 0;
+    var sls = Number(entry.styleAndLayoutStart);
+    if (isFinite(sls) && sls > 0 && sls <= fStart + fDur + 1) {
+      rec.preMs = Math.max(0, Math.round(sls - fStart));
+      rec.renderMs = Math.max(0, Math.round(fStart + fDur - sls));
+    }
     // v0.3.5 P0：上下文只在开关开着时记录（关掉后明细不带这些键，旧消费端不受影响）。
     if (settings.lafCtxOn) {
       var ctx = lafCtxOf(entry.startTime, entry.duration);
@@ -1621,6 +1825,8 @@
               && ms >= LAF_MIN_DETAIL_MS) {
               recordLafDetail(e);
             }
+            // v0.4.6 5.8：风暴期只复用这条回调，每帧多压一个时间戳。
+            if (stormWanted() && ms >= LAF_MIN_DETAIL_MS) noteStormFrame();
           }
         } catch (e2) { /* 观测失败不能影响宿主 */ }
       });
@@ -1640,11 +1846,74 @@
   // ---- v0.3.1 滚动：观测 + 滚动期临时关闭消息层 mask ----
   // 只认时间线滚动容器的 scroll 事件。capture 阶段必须开：scroll 不冒泡，
   // 但 capture 会经过 document，能收到所有后代的 scroll。
+
+  // ---- v0.4.6 5.1：遮罩项自检 ----
+  // 宿主 4.x 的消息层已经没有遮罩：开关开着也不再写 data-lagfix-scroll。判断在
+  // 下一帧里读一次计算样式（样式本来就要在那一帧重算，不额外强制布局），
+  // 不在滚动事件处理里同步执行，也不新增定时器。
+  // 暂停观测期间不读文档、不写属性：面板重建也不再排自检，恢复后下一次滚动重新判断。
+  function maskWanted() {
+    return !!(settings.maskOffOnScroll && settings.observe && !state.dead);
+  }
+  function cancelMaskProbe() {
+    if (maskRaf) { try { cancelAnimationFrame(maskRaf); } catch (e) {} maskRaf = 0; }
+  }
+  function resetMaskProbe() {
+    cancelMaskProbe();
+    maskState = -1;
+    maskCheckedAt = 0;
+    maskEl = null;
+  }
+  function scheduleMaskProbe() {
+    if (!maskWanted() || maskRaf) return;
+    var now = performance.now();
+    // 判断得出结果时 60 秒内复用；判断不出时最多每秒重试一次（不锁满 60 秒，也不逐帧查文档）。
+    var wait = maskState === -1 ? MASK_RETRY_MS : MASK_RECHECK_MS;
+    var stale = !maskCheckedAt || now - maskCheckedAt >= wait;
+    var gone = !!maskEl && !maskEl.isConnected;
+    if (!(stale || gone)) return;
+    try { maskRaf = requestAnimationFrame(judgeMask); } catch (e) { maskRaf = 0; }
+  }
+  function judgeMask() {
+    maskRaf = 0;
+    try {
+      var el = null;
+      if (typeof document.querySelector === "function") el = document.querySelector(MESSAGE_LAYER_SEL);
+      var next = -1;
+      if (el) {
+        var v = null;
+        if (typeof window.getComputedStyle === "function") {
+          var cs = window.getComputedStyle(el);
+          if (cs) v = String(cs.maskImage || cs.webkitMaskImage || "");
+        }
+        // 读不到计算样式（或样式对象里没有这个属性）时保持「未判断」：
+        // 不能把“没读到”说成“宿主已移除”。真实浏览器里未设置时就是 "none"。
+        if (v !== null) {
+          v = v.trim();
+          next = !v ? -1 : (/^none$/i.test(v) ? 0 : 1);
+        }
+      }
+      maskEl = el;
+      maskCheckedAt = performance.now();
+      var changed = next !== maskState;
+      maskState = next;
+      // 判断由一次滚动触发：有遮罩就按原逻辑补上属性与 180ms 定时器，
+      // 没有则走 inactive 分支（幂等清理）。后续滚动事件按这个结果处理。
+      setScrollMaskActive(maskState === 1);
+      if (changed) {
+        if (state.panelOpen) { try { rebuildPanel(); } catch (e) {} }
+        renderPanelStatus();
+      }
+    } catch (e) {
+      maskState = -1;
+    }
+  }
+
   function setScrollMaskActive(active) {
     try {
       var root = document.documentElement;
       if (!root) return;
-      if (active && settings.maskOffOnScroll && !state.dead) {
+      if (active && maskWanted() && maskState === 1) {
         // 只在第一次滚动时写属性；后续 scroll 只刷新 deadline，避免热路径反复
         // 触发同值属性写入。属性被宿主/别的脚本删掉时会重新补上。
         if (root.getAttribute("data-lagfix-scroll") !== "1") {
@@ -1657,7 +1926,11 @@
       } else {
         if (scrollMaskTimer) { clearTimeout(scrollMaskTimer); scrollMaskTimer = null; }
         scrollMaskDeadline = 0;
-        root.removeAttribute("data-lagfix-scroll");
+        // v0.4.6：自检为「无」后每个滚动事件都会走到这里；属性本来就不在时
+        // 不碰 DOM，热路径上只多一次属性查找。
+        if (root.getAttribute("data-lagfix-scroll") !== null) {
+          root.removeAttribute("data-lagfix-scroll");
+        }
       }
     } catch (e) {}
   }
@@ -1682,7 +1955,8 @@
       if (!settings.scrollDiagOn && !settings.maskOffOnScroll
         && !(settings.sessionDiagOn && settings.observe)
         && !settings.loadOlderPaceOn
-        && !(settings.lafDiagOn && settings.lafCtxOn && settings.observe)) return;
+        && !(settings.lafDiagOn && settings.lafCtxOn && settings.observe)
+        && !jumpWanted()) return;
       var el = ev && ev.target;
       // 滚动事件的 target 就是滚动容器本身，不向上 closest()；target 没有
       // matches（合成事件/测试 stub）时直接放行，不能因此报错。
@@ -1707,7 +1981,13 @@
       }
       // v0.3.5 P0：独立时间戳，关掉滚动诊断也不影响上下文归因。
       if (lafCtxWanted()) lastLafScrollAt = performance.now();
-      if (settings.maskOffOnScroll) setScrollMaskActive(true);
+      if (settings.maskOffOnScroll) {
+        // v0.4.6：先按需排一次自检（未判断/元素换人/超过 60 秒），再按当前结果处理。
+        scheduleMaskProbe();
+        setScrollMaskActive(true);
+      }
+      // v0.4.6 5.3：画面跳动归因只多一次数值比较。
+      if (jumpWanted()) noteTimelineJump(el);
       // v0.3.2：按 pane 记录滚动活动；找不到 pane 时归到当前主会话。
       if (settings.sessionDiagOn && settings.observe) {
         var pane = null;
@@ -1758,7 +2038,77 @@
       || (settings.sessionDiagOn && settings.observe)
       || settings.loadOlderPaceOn
       // v0.3.5 P0：长帧上下文需要滚动时间戳，即使滚动诊断关着。
-      || (settings.lafDiagOn && settings.lafCtxOn && settings.observe));
+      || (settings.lafDiagOn && settings.lafCtxOn && settings.observe)
+      // v0.4.6 5.3：画面跳动归因要在滚动事件里比较 scrollTop。
+      || jumpWanted());
+  }
+
+  // ---- v0.4.6 5.3：画面跳动归因（只读，默认开）----
+  // 时间线滚动容器相邻两次 scroll 事件的 scrollTop 相差 ≥120px，且前 200ms 没有
+  // 滚轮/触摸/指针/滚动键输入 → 记一次跳动。四个输入监听只在内存里写一个时间戳，
+  // 不记录、不上报任何输入内容。不改滚动位置、不拦截事件、不新增 rAF 和定时器。
+  // 监听挂在捕获阶段：宿主或别的脚本在目标上 stopPropagation() 时，冒泡阶段到不了
+  // document，用户自己的滚动就会被记成「跳动」（尚未在实机上确认宿主会这样拦截，
+  // 捕获阶段先于任何目标处理器执行，不依赖这个前提）。
+  function jumpWanted() {
+    return !!(settings.jumpDiagOn && settings.observe && !state.dead);
+  }
+  function onJumpInput() {
+    lastInputAt = performance.now();
+  }
+  var JUMP_SCROLL_KEYS = { ArrowUp: 1, ArrowDown: 1, PageUp: 1, PageDown: 1, Home: 1, End: 1, " ": 1 };
+  function onJumpKeydown(ev) {
+    try {
+      if (!ev) return;
+      var k = ev.key != null ? String(ev.key) : "";
+      if (JUMP_SCROLL_KEYS[k] || ev.code === "Space") lastInputAt = performance.now();
+    } catch (e) {}
+  }
+  function setJumpInputListeners(on) {
+    try {
+      if (on) {
+        document.addEventListener("wheel", onJumpInput, { passive: true, capture: true });
+        document.addEventListener("touchstart", onJumpInput, { passive: true, capture: true });
+        document.addEventListener("pointerdown", onJumpInput, { passive: true, capture: true });
+        document.addEventListener("keydown", onJumpKeydown, { passive: true, capture: true });
+      } else {
+        // 移除时的 capture 标记必须与登记时一致，否则摘不掉。
+        document.removeEventListener("wheel", onJumpInput, true);
+        document.removeEventListener("touchstart", onJumpInput, true);
+        document.removeEventListener("pointerdown", onJumpInput, true);
+        document.removeEventListener("keydown", onJumpKeydown, true);
+      }
+    } catch (e) {}
+  }
+  function noteTimelineJump(el) {
+    var st = el.scrollTop;
+    if (typeof st !== "number" || !isFinite(st)) return;
+    var now = performance.now();
+    var prev = jumpLast.get(el);
+    if (prev !== undefined) {
+      var delta = st - prev;
+      var px = Math.abs(delta);
+      if (px >= JUMP_MIN_PX && !(lastInputAt > 0 && now - lastInputAt <= JUMP_INPUT_MS)) {
+        // 按顺序取第一个命中：跟随输出 → 刚补页 → 回到底部 → 其它。
+        var kind = "other";
+        if (el.getAttribute("data-following") === "true") kind = "follow";
+        else if (lastLoadOlderOkAt > 0 && now - lastLoadOlderOkAt <= JUMP_LOADOLDER_MS) {
+          kind = "loadOlder";
+        } else if (delta > 0 && typeof el.scrollHeight === "number"
+          && typeof el.clientHeight === "number"
+          && el.scrollHeight - st - el.clientHeight < JUMP_BOTTOM_PX) {
+          kind = "bottom";
+        }
+        jumpStat.n++;
+        if (px > jumpStat.max) jumpStat.max = Math.round(px);
+        jumpStat[kind]++;
+        jumpRing.push({ t: Date.now(), px: Math.round(px), kind: kind });
+        if (jumpRing.length > JUMP_RING_MAX) jumpRing.shift();
+        jumpVersion++;
+      }
+    }
+    // 基线只记在自己的容器上：容器换了元素自然没有基线，不跨容器比较。
+    jumpLast.set(el, st);
   }
 
   // ---- v0.3.1 输入延迟：只采输入框内的按键，一次 closest，不拦截事件 ----
@@ -1785,6 +2135,8 @@
 
   setScrollListener(scrollWatchNeeded());
   setInputListener(settings.inputLagOn && settings.observe);
+  // v0.4.6：画面跳动归因的四个输入监听随开关装卸（幂等）。
+  try { setJumpInputListeners(jumpWanted()); } catch (e) {}
   syncCvAttr();   // v0.3.4：启动即对齐一次（幂等，属性只在开关开时出现）
   // v0.4.0 T1：启动即按设置安装/还原第三方定时器归因（默认关）。
   try { applyTimerSettings(); } catch (e) { err(); }
@@ -1794,6 +2146,7 @@
     try {
       if (scrollMaskTimer) { clearTimeout(scrollMaskTimer); scrollMaskTimer = null; }
       scrollMaskDeadline = 0;
+      cancelMaskProbe();   // v0.4.6：在途的遮罩自检请求一并取消
       var root = document.documentElement;
       if (root) {
         root.removeAttribute("data-lagfix-scroll");
@@ -2524,6 +2877,9 @@
     detailVersion++;
     loadOlderDetail.push(entry);
     if (loadOlderDetail.length > LOAD_OLDER_DETAIL_MAX) loadOlderDetail.shift();
+    // v0.4.6 5.3：成功补页的完成时刻，画面跳动的 loadOlder 类按它判定（≤500ms）。
+    // 只在滚动诊断开着时才有这条观测路径；诊断关闭时该类不会命中，跳动归入 other。
+    if (entry.ok) lastLoadOlderOkAt = performance.now();
     // v0.4.3 P0：切换后 30 秒内的成功补页 live 累加（依赖 scrollDiagOn，默认开）。
     // v0.4.4：同时累加实际行数增量，供「每 1000 行」归一化 A/B；坏数字按 0。
     if (settings.switchDiagOn && settings.observe) {
@@ -2865,7 +3221,7 @@
 
   function armWatchdog() {
     if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
-    watchdogTimer = lafSetInterval(function () {
+    watchdogTimer = lafSetInterval(function watchdogTick() {
       if (state.dead) return;
       try {
         if (!state.el || !state.el.isConnected || state.el.getAttribute(ATTR) === null) {
@@ -2896,7 +3252,7 @@
 
   function startReacquire() {
     if (acquireTimer) return;
-    acquireTimer = lafSetInterval(function () {
+    acquireTimer = lafSetInterval(function reacquireTick() {
       if (state.dead) return;
       var a = findAnchor();
       if (a) {
@@ -2922,7 +3278,7 @@
   }
 
   // 初始锚点获取
-  acquireTimer = lafSetInterval(function () {
+  acquireTimer = lafSetInterval(function acquireTick() {
     if (state.dead) return;
     var a = findAnchor();
     if (a) {
@@ -3283,7 +3639,7 @@
     el.addEventListener("mouseenter", function () {
       if (statsHideTimer) { clearTimeout(statsHideTimer); statsHideTimer = null; }
       if (statsShowTimer) clearTimeout(statsShowTimer);
-      statsShowTimer = lafSetTimeout(function () { statsShowTimer = null; showStats(); }, 120);
+      statsShowTimer = lafSetTimeout(function statsReveal() { statsShowTimer = null; showStats(); }, 120);
     });
     el.addEventListener("mouseleave", function () {
       if (statsShowTimer) { clearTimeout(statsShowTimer); statsShowTimer = null; }
@@ -3592,7 +3948,7 @@
   function scheduleHideStats() {
     if (statsPinned) return;
     if (statsHideTimer) clearTimeout(statsHideTimer);
-    statsHideTimer = lafSetTimeout(function () {
+    statsHideTimer = lafSetTimeout(function statsHideFire() {
       statsHideTimer = null;
       hideStats(false);
     }, 260);
@@ -4026,6 +4382,18 @@
       + "并把这次卡顿归到「刷新合并」「滚动」「通知」或「其它」四类之一，方便判断下一步该优化哪里。\n"
       + "不会做什么：不读对话内容，不改数据，也不让画面变快；只在上面的「卡顿来源定位」已开启时生效。\n"
       + "代价：极低，只多记几个时间差。"));
+    // v0.4.6：画面跳动归因（只读，默认开）+ 左栏只读观测，并入同一个开关。
+    c2b.appendChild(rowEl("画面跳动归因", "记录卡顿时画面自己跳了几下、跳了多远、是不是自动补出更早的消息或跟随输出造成的；同时只读左栏会话列表的条目顺序和滚动位置。",
+      switchEl(settings.jumpDiagOn, function (v) {
+        settings.jumpDiagOn = v; saveSettings(); applyScrollSettings();
+        rebuildPanel(); renderPanelStatus();
+      }),
+      "会做什么：聊天区的滚动位置自己变了 120 像素以上、而刚才并没有滚动或按键时记一条：跳了多远，"
+      + "是不是正在跟随最新输出、是不是刚加载完更早的消息、是不是回到了底部；最多保留最近 10 次。"
+      + "同时每次采集看一眼左侧会话列表的条目顺序和滚动位置，用来查「条目上下换位」。\n"
+      + "不会做什么：不改滚动位置，不拦截滚轮和按键，不改左栏排序；不读会话标题和项目名，只比较条目编号的先后。"
+      + "关掉后不再记录，也不再检查左栏。\n"
+      + "代价：极低，只在滚动和采集时多几次数值比较。"));
     // v0.4.0 T1：第三方定时器归因，默认关闭；用户语言，不写 setTimeout 等内部词。
     c2b.appendChild(rowEl("第三方定时器归因 · 实验", "找出每隔一段时间自动运行、又占住画面很久的任务来自哪个插件。",
       switchEl(settings.timerDiagOn, function (v) {
@@ -4138,15 +4506,28 @@
     capScroll.textContent = "滚动";
     sFix.appendChild(capScroll);
     var c3d = card();
-    c3d.appendChild(rowEl("滚动时去掉渐隐", "滚动聊天区时暂时去掉上下边缘的渐隐，停止 180ms 后恢复。",
+    // v0.4.6：宿主 4.x 的消息层已经没有渐隐。自检结果为「无」时说明文字如实写明
+    // 这一项目前不起作用；开关值不动，宿主以后恢复渐隐时仍按用户的选择生效。
+    var maskGone = maskState === 0;
+    if (maskWanted()) { try { scheduleMaskProbe(); } catch (e) {} }
+    c3d.appendChild(rowEl("滚动时去掉渐隐",
+      maskGone
+        ? "当前 ZCode 的消息层已经没有渐隐，这一项目前自动停用，不起作用。"
+        : "滚动聊天区时暂时去掉上下边缘的渐隐，停止 180ms 后恢复。",
       switchEl(settings.maskOffOnScroll, function (v) {
         settings.maskOffOnScroll = v; saveSettings(); applyScrollSettings(); rebuildPanel();
       }),
-      "会做什么：滚动聊天区时，暂时去掉消息上下边缘的渐隐；停止滚动 180ms 后自动恢复。"
-      + "只改变画面效果，不改变消息位置和高度。\n"
-      + "不会做什么：不影响消息内容、滚动位置和滚动条，也不改任何会话数据。\n"
-      + "注意：这项依赖 ZCode 当前使用的渐隐实现；如果以后 ZCode 改了写法，这一项会失效，"
-      + "届时滚动流畅度不会改善。"));
+      maskGone
+        ? "会做什么：目前什么都不做。当前版本的 ZCode 已经移除了消息层渐隐，这一项找不到作用对象，"
+          + "开着也不会改变任何画面或滚动行为。\n"
+          + "不会做什么：不改变消息内容、滚动位置和滚动条，也不改任何会话数据。\n"
+          + "说明：插件每次启动后会自己检查 ZCode 还有没有这层渐隐，没有时自动停用，不需要你手动处理；"
+          + "开关值保留，是为了以后 ZCode 恢复渐隐时还能按你的选择生效。"
+        : "会做什么：滚动聊天区时，暂时去掉消息上下边缘的渐隐；停止滚动 180ms 后自动恢复。"
+          + "只改变画面效果，不改变消息位置和高度。\n"
+          + "不会做什么：不影响消息内容、滚动位置和滚动条，也不改任何会话数据。\n"
+          + "说明：插件会自己检查当前 ZCode 还有没有这层渐隐；检查到没有时，这一项自动停用"
+          + "并在说明里写明，不需要你手动处理。"));
     sFix.appendChild(c3d);
 
     var capPane = document.createElement("div");
@@ -4241,6 +4622,19 @@
       + "不会做什么：不改变面板内容、滚动位置、消息数据或工具执行；不新增任何页面上的标记。\n"
       + "代价：面板常开时聊天文字可能更晚更新（至少 400ms 一次），角标位置更新更慢。\n"
       + "说明：这是一项实验，需要实际对比开/关的卡顿数据；没有明显改善就保持关闭。"));
+    // v0.4.6 5.8：风暴期节流（实验，默认关）。
+    c3f.appendChild(rowEl("连续卡顿时放慢刷新 · 实验", "画面连续卡顿（10 秒内至少 6 次卡住超过 100 毫秒）时，把刷新间隔至少放到 300ms；缓过来后自动恢复。",
+      switchEl(settings.stormGuardOn, function (v) {
+        settings.stormGuardOn = v; saveSettings(); applyScrollSettings();
+        rebuildPanel(); renderPanelStatus();
+      }),
+      "会做什么：最近 10 秒里画面卡住超过 100 毫秒的次数达到 6 次时，认为正处于连续卡顿，"
+      + "把刷新间隔至少拉到 300ms（原本的间隔更长时保持不变）；降到 3 次以下后自动恢复。\n"
+      + "不会做什么：不跳过、不丢弃任何刷新，内容不会少；不改「最短刷新间隔」「卡顿时自动放慢」、"
+      + "自动补历史和滚动位置。需要「合并刷新」和「卡顿来源定位」都开着才会生效。\n"
+      + "代价：连续卡顿期间，内容更新最多晚 180ms 出现，跟随输出时步子更大；不卡的时候没有任何变化。\n"
+      + "说明：这是一项实验，默认关闭，需要实际对比开/关的卡顿数据；没有明显改善就保持关闭。",
+      !settings.throttleOn));
     sFix.appendChild(c3f);
     sections.fix = sFix;
 
@@ -4260,7 +4654,7 @@
         armedAt = now;
         rz.textContent = "确认重启？（5 秒内再点一次）";
         if (disarmTimer) clearTimeout(disarmTimer);
-        disarmTimer = lafSetTimeout(function () {
+        disarmTimer = lafSetTimeout(function restartDisarm() {
           disarmTimer = null;
           armedAt = 0;
           rz.textContent = "重启 ZCode";
@@ -4275,7 +4669,7 @@
       rz.disabled = true;
       rz.textContent = "已请求重启，正在等待 ZCode 响应…";
       renderPanelStatus();
-      lafSetTimeout(function () {
+      lafSetTimeout(function restartRetryRestore() {
         if (!rz.parentNode || !state.restartRequested) return;
         rz.disabled = false;
         rz.textContent = "重启 ZCode（上次未生效，可再试）";
@@ -4316,7 +4710,7 @@
       renderUpdateStatus();
       // 主进程下一个采集周期（默认 ≤5s）发出请求；15s 仍无结果就恢复按钮，
       // 避免永久卡在「检查中」（结果到了仍会显示）。
-      lafSetTimeout(function () {
+      lafSetTimeout(function updateCheckRestore() {
         if (!up.parentNode) return;
         up.disabled = false;
         up.textContent = "检查更新";
@@ -4350,7 +4744,7 @@
         + "（仅关闭窗口不算），不要自动重启。";
       var restore = function (label) {
         upCopy.textContent = label;
-        lafSetTimeout(function () { upCopy.textContent = "复制安装口令"; }, 1500);
+        lafSetTimeout(function upCopyLabelReset() { upCopy.textContent = "复制安装口令"; }, 1500);
       };
       try {
         var p = navigator.clipboard && navigator.clipboard.writeText
@@ -4390,7 +4784,7 @@
       try { window.open(url, "_blank", "noopener"); } catch (e) {}
     });
     c4.appendChild(rowEl("反馈问题",
-      "打开 GitHub 问题页；请附 /lagfix report 结果和日志文件夹里的 main.log、最近一个 observe-*.jsonl。日志只含指标，不含消息正文。",
+      "打开 GitHub 问题页；请附 /lagfix report 结果和日志文件夹里的 main.log、最近两三个 observe-*.jsonl（含 .1、.2 等归档）。日志只含指标，不含消息正文。",
       fbBtn));
     // 日志位置与预算：路径由主进程注入（window.__lagfixDataDir），
     // 上限随采集 payload 回传，由主进程执行删除/滚动。
@@ -4406,7 +4800,7 @@
           navigator.clipboard.writeText(dataDir);
         }
         copyBtn.textContent = "已复制";
-        lafSetTimeout(function () { copyBtn.textContent = "复制路径"; }, 1500);
+        lafSetTimeout(function pathCopyLabelReset() { copyBtn.textContent = "复制路径"; }, 1500);
       } catch (e) {}
     });
     var logCtl = document.createElement("div");
@@ -4977,6 +5371,11 @@
     if (settings.refocusGuardOn && refocusGuardUntil && now < refocusGuardUntil) {
       ms = Math.max(ms, 400);
     }
+    // v0.4.6 5.8：风暴期下限同样不进缓存——进入/退出都要当拍生效，退出后不拖尾。
+    if (stormWanted()) {
+      stormPrune(now);
+      if (stormActive) ms = Math.max(ms, STORM_FLOOR_MS);
+    }
     state.lastEffMs = ms;
     return ms;
   }
@@ -5044,7 +5443,7 @@
         if (settings.hiddenSkipOn && document.hidden) {
           if (!pending) {
             pending = true;
-            timer = lafSetTimeout(function () { timer = null; pending = false; fire(); }, 1000);
+            timer = lafSetTimeout(function hiddenFlush() { timer = null; pending = false; fire(); }, 1000);
           }
           return;
         }
@@ -5057,7 +5456,7 @@
           fire();
         } else if (!pending) {
           pending = true;
-          timer = lafSetTimeout(function () { timer = null; pending = false; fire(); }, wait);
+          timer = lafSetTimeout(function throttledFlush() { timer = null; pending = false; fire(); }, wait);
         }
       }
       // 回前台合并补发：只处理本订阅自己的 pending，不影响其它订阅。
@@ -5087,7 +5486,7 @@
       fixState.reason = "ZCode 的会话还没加载好（已停止重试）";
       return;
     }
-    fixState.retryTimer = lafSetTimeout(function () {
+    fixState.retryTimer = lafSetTimeout(function throttleRetry() {
       fixState.retryTimer = null;
       if (state.dead || !settings.throttleOn || fixState.applied) return;
       applyThrottle();
@@ -5233,7 +5632,7 @@
           // stale：宿主正在分页加载；retryable-failure：传输失败可重试。
           // 两者都退避后再试，最多 6 次（约 12s），避免无限循环。
           if (r && (r.status === "stale" || r.status === "retryable-failure")) {
-            lafSetTimeout(function () { resumeStore(st, attempt + 1); }, 600 * (attempt + 1));
+            lafSetTimeout(function resumeStoreRetry() { resumeStore(st, attempt + 1); }, 600 * (attempt + 1));
           }
         }).catch(function () {});
       }
@@ -5249,7 +5648,7 @@
       // 把 store 留在 pending 槽里，等窗口结束后再补一次。
       fixState.blockedStore = st;
       if (!fixState.resumeTimer) {
-        fixState.resumeTimer = lafSetTimeout(function () {
+        fixState.resumeTimer = lafSetTimeout(function resumeBlockedStore() {
           fixState.resumeTimer = null;
           var pending = fixState.blockedStore;
           fixState.blockedStore = null;
@@ -5426,10 +5825,25 @@
       inputRing.length = 0;
       inputPendingAt = 0;
     }
-    if (!settings.maskOffOnScroll || state.dead) setScrollMaskActive(false);
+    if (!settings.maskOffOnScroll || state.dead) {
+      setScrollMaskActive(false);
+      // v0.4.6：关掉遮罩项后判断结果作废，重新开启时重新判断。
+      try { resetMaskProbe(); } catch (e) {}
+    }
     // v0.4.3：LoAF 计数随滚动诊断，归因环随 lafDiagOn；两者任一需要才保留观察器。
     if (!settings.lafDiagOn || state.dead) {
       clearLafDetail();
+    }
+    // v0.4.6 5.8：风暴期只复用长帧观察器；实验关闭或父开关关闭时时间环与计数清空。
+    if (!settings.stormGuardOn || !settings.lafDiagOn || state.dead) resetStorm();
+    // v0.4.6 5.3/5.7：关掉画面跳动归因时移除四个输入监听、清跳动环与左栏环；
+    // 仅为它保留的 scroll 监听由下面一行按 scrollWatchNeeded 卸载。
+    if (!jumpWanted()) {
+      try { setJumpInputListeners(false); } catch (e) {}
+      resetJump();
+      resetNav();
+    } else {
+      try { setJumpInputListeners(true); } catch (e) {}
     }
     // v0.3.5：P0 关闭（或父开关关）时清掉上下文时间戳与周期计数；重新开启从 0 起算。
     if (!settings.lafCtxOn || !settings.lafDiagOn || state.dead) {
@@ -5477,6 +5891,9 @@
       settings.switchDiagOn = false;
       // v0.4.4：切换回填大页实验一并关，窗口与计数清零，面板复选框同步取消。
       settings.switchBackfillPageOn = false;
+      // v0.4.6：画面跳动归因与风暴期节流一并关，环/计数/监听/判断请求清空。
+      settings.jumpDiagOn = false;
+      settings.stormGuardOn = false;
       // v0.3.7：自动检查更新一并关；缓存/在途标记/红点全部清掉，避免还原后还留着“有新版本”。
       settings.autoUpdateCheckOn = false;
       saveSettings();
@@ -5487,6 +5904,12 @@
       try { setTimerProbe(false); } catch (e) {}
       try { applyPaneSettings(); } catch (e) {}
       setScrollMaskActive(false);
+      try { resetMaskProbe(); } catch (e) {}
+      try { setJumpInputListeners(false); } catch (e) {}
+      resetSelf();
+      resetJump();
+      resetNav();
+      resetStorm();
       try { if (lafObserver) lafObserver.disconnect(); } catch (e) {}
       setScrollListener(false);
       setPageUnloadListener(false);
@@ -5579,6 +6002,8 @@
       state.frames = 0;
       // per-session 的 commitRate 同理，从恢复时刻重新起算。
       try { restartSessionSampling(); } catch (e) {}
+      // v0.4.6：恢复后画面跳动归因的四个输入监听挂回来（幂等）。
+      try { setJumpInputListeners(jumpWanted()); } catch (e) {}
     } else {
       try { if (mo) { mo.disconnect(); mo = null; } } catch (e) {}
       try { if (ltObserver) ltObserver.disconnect(); } catch (e) {}
@@ -5589,6 +6014,16 @@
       anyScrollEvents = 0;
       lafCount = 0;
       resetLafCtx();   // v0.3.5：暂停期间不保留上一段的长帧上下文
+      // v0.4.6：暂停时移除四个输入监听，自身计时环、跳动/左栏基线与风暴期时间环清空。
+      try { setJumpInputListeners(false); } catch (e) {}
+      resetSelf();
+      resetJump();
+      resetNav();
+      resetStorm();
+      // v0.4.6：暂停时摘掉遮罩属性、清 180ms 定时器与在途的自检请求，判断结果作废；
+      // 恢复后下一次滚动或面板重建重新判断。
+      setScrollMaskActive(false);
+      try { resetMaskProbe(); } catch (e) {}
       // v0.3.2：暂停期间不观察提交，但保留桶；恢复后重新同步。
       resetSessionCounts();
       try { if (sessionMO) sessionMO.disconnect(); } catch (e) {}
@@ -5647,6 +6082,9 @@
     var wasPanelQuiet = settings.panelQuietOn;
     // v0.4.0 T1：第三方定时器归因。
     var wasTimerDiag = settings.timerDiagOn;
+    // v0.4.6：画面跳动归因（含左栏观测）与风暴期节流。
+    var wasJumpDiag = settings.jumpDiagOn;
+    var wasStorm = settings.stormGuardOn;
     mergeStored(o, settings);
     if (settings.badMs <= settings.warnMs) settings.badMs = settings.warnMs + 1;
     if (settings.observe !== wasObserve) setObserving(settings.observe, true);
@@ -5657,7 +6095,9 @@
       || settings.maskOffOnScroll !== wasMask
       || settings.lafDiagOn !== wasLafDiag || settings.loadOlderPaceOn !== wasPace
       || settings.switchBackfillPageOn !== wasPage
-      || settings.lafCtxOn !== wasLafCtx) {
+      || settings.lafCtxOn !== wasLafCtx
+      || settings.jumpDiagOn !== wasJumpDiag
+      || settings.stormGuardOn !== wasStorm) {
       applyScrollSettings(paceTurnedOn, pageTurnedOn);
       // 降频或切换回填打开时立即尝试装包装（scrollDiagOn 可能是关的）。
       if (settings.loadOlderPaceOn || settings.switchBackfillPageOn) {
@@ -5748,6 +6188,8 @@
       switchBackfillPageOn: settings.switchBackfillPageOn,
       timerDiagOn: settings.timerDiagOn,
       autoUpdateCheckOn: settings.autoUpdateCheckOn,
+      // v0.4.6
+      jumpDiagOn: settings.jumpDiagOn, stormGuardOn: settings.stormGuardOn,
       logMaxMB: settings.logMaxMB,
       warnMs: settings.warnMs, badMs: settings.badMs, collectSec: settings.collectSec,
     };
@@ -5829,7 +6271,14 @@
         + ":" + (d.src || "") + ":" + (d.sinceNotify == null ? "" : d.sinceNotify)
         + ":" + (d.sinceFlush == null ? "" : d.sinceFlush)
         + ":" + (d.sinceScroll == null ? "" : d.sinceScroll)
-        + ":" + (d.sinceCommit == null ? "" : d.sinceCommit));
+        + ":" + (d.sinceCommit == null ? "" : d.sinceCommit)
+        // v0.4.6：新字段也进指纹，只有函数名 / 触发类型 / 两段耗时不同的两条记录不会被当成没变化。
+        + ":" + (d.fn == null ? "" : d.fn) + ":" + (d.type == null ? "" : d.type)
+        + ":" + (d.preMs == null ? "" : d.preMs) + ":" + (d.renderMs == null ? "" : d.renderMs)
+        // 脚本身份（来源 / 调用点 / 耗时）也进指纹：只比较条数会把「同数量、不同来源」当成没变化。
+        + ":" + (d.scripts || []).map(function (s) {
+          return (s && s.src || "") + "~" + (s && s.invoker || "") + "~" + (s && s.ms || 0);
+        }).join(","));
     }
     return parts.join("|");
   }
@@ -5954,6 +6403,145 @@
     };
   }
 
+  // ---- v0.4.6 观测快照 ----
+  // 环沿用自己的约定：环为空时省略 detail 键（消费端停止向前回退）；
+  // 环非空且自上次采集后没有变化时发 []（消费端向前找最近一次非空数组）。
+  // 这样清空环之后，旧的明细不会被「向前回退」重新捞出来，也不需要代际号。
+  function ringDetail(version, lastVersion, ring) {
+    if (!ring.length) return null;
+    return version === lastVersion ? [] : ring.slice();
+  }
+
+  function maskSnapshot() {
+    if (!settings.maskOffOnScroll || state.dead) return null;
+    return maskState === 1 ? 1 : maskState === 0 ? 0 : null;
+  }
+
+  function selfSnapshot() {
+    if (!settings.observe || state.dead) return null;
+    var out = { count: selfCount, max: selfMax };
+    var detail = ringDetail(selfVersion, lastSelfVersion, selfRing);
+    if (detail !== null) out.detail = detail;
+    lastSelfVersion = selfVersion;
+    return out;
+  }
+
+  function jumpSnapshot() {
+    if (!jumpWanted()) return null;
+    var out = {
+      n: jumpStat.n, max: jumpStat.max,
+      follow: jumpStat.follow, loadOlder: jumpStat.loadOlder,
+      bottom: jumpStat.bottom, other: jumpStat.other,
+    };
+    var detail = ringDetail(jumpVersion, lastJumpVersion, jumpRing);
+    if (detail !== null) out.detail = detail;
+    lastJumpVersion = jumpVersion;
+    return out;
+  }
+
+  function hostOf() {
+    try {
+      var h = window.__lagfixHost;
+      return typeof h === "string" && h ? h.slice(0, 32) : null;
+    } catch (e) { return null; }
+  }
+
+  // v0.4.6 5.8：storm.on 是「开关 + 父开关 + 观测 + 未自禁用」的合取；
+  // active 是采样当时是否在风暴期；hits 是进入次数（随包装器生命周期清零）。
+  function stormSnapshot() {
+    if (!settings.stormGuardOn) return null;
+    if (stormWanted()) stormPrune(performance.now());
+    return { on: stormWanted() ? 1 : 0, active: stormActive ? 1 : 0, hits: stormHits };
+  }
+
+  // 两次采集共有的条目里，相对顺序变了的最少条目数（最长不下降子序列之外的条目）。
+  // 虚拟列表因滚动换掉的条目不在两边都出现，不计入；少于 2 个共有条目时无从比较。
+  function navDiff(prev, cur) {
+    var pos = Object.create(null);
+    var i;
+    for (i = 0; i < prev.length; i++) pos[prev[i]] = i;
+    var seq = [];
+    for (i = 0; i < cur.length; i++) {
+      var p = pos[cur[i]];
+      if (p !== undefined) seq.push(p);
+    }
+    if (seq.length < 2) return 0;
+    var tails = [];
+    for (i = 0; i < seq.length; i++) {
+      var lo = 0, hi = tails.length;
+      while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if (tails[mid] <= seq[i]) lo = mid + 1; else hi = mid;
+      }
+      if (lo === tails.length) tails.push(seq[i]); else tails[lo] = seq[i];
+    }
+    return seq.length - tails.length;
+  }
+
+  // v0.4.6 5.7：左栏只读观测。每次采集一次 querySelectorAll + 一次数组比较；
+  // 顺序数组与 key 只在内存里比较，样本里只有计数与位移。不读标题、项目名。
+  function navFindScroller(first) {
+    var p = first.parentNode;
+    while (p) {
+      var oy = "";
+      try { oy = String(window.getComputedStyle(p).overflowY || ""); } catch (e) { return null; }
+      if (oy === "auto" || oy === "scroll") return p;
+      p = p.parentNode;
+    }
+    return null;
+  }
+  function navSnapshot() {
+    if (!jumpWanted()) return null;
+    // 先采样再出快照：本次采集算出的变化要进本条样本（finally 里会按周期清零）。
+    try {
+      var items = document.querySelectorAll(NAV_ITEM_SEL);
+      var order = [];
+      var i;
+      for (i = 0; i < items.length; i++) order.push(items[i].getAttribute("data-task-item-key") || "");
+      var top = null;
+      if (order.length) {
+        // 滚动容器用缓存：不在文档里、或不包含第一个条目时按宿主同款算法重新找。
+        var first = items[0];
+        if (!(navScroller && navScroller.isConnected && navScroller.contains
+          && navScroller.contains(first))) {
+          navScroller = navFindScroller(first);
+        }
+        if (navScroller) {
+          var st = navScroller.scrollTop;
+          if (typeof st === "number" && isFinite(st)) top = st;
+        }
+      } else {
+        navScroller = null;
+      }
+      var px = null;
+      if (top !== null && navScrollTop !== null) px = Math.abs(top - navScrollTop);
+      if (order.length && navOrder && navOrder.length) {
+        var moved = navDiff(navOrder, order);
+        if (moved > 0) {
+          navStat.reorder++;
+          navStat.moved += moved;
+          navRing.push({ t: Date.now(), moved: moved, px: px === null ? null : Math.round(px) });
+          if (navRing.length > NAV_RING_MAX) navRing.shift();
+          navVersion++;
+        }
+      }
+      if (px !== null && px >= NAV_SCROLL_JUMP_PX) {
+        navStat.scrollJump++;
+        if (px > navStat.maxPx) navStat.maxPx = Math.round(px);
+      }
+      navOrder = order;
+      navScrollTop = top;
+    } catch (e) {}
+    var out = {
+      reorder: navStat.reorder, moved: navStat.moved,
+      scrollJump: navStat.scrollJump, maxPx: navStat.maxPx,
+    };
+    var detail = ringDetail(navVersion, lastNavVersion, navRing);
+    if (detail !== null) out.detail = detail;
+    lastNavVersion = navVersion;
+    return out;
+  }
+
   window.__lagfixCollect = function () {
     if (state.panelOpen) refreshLogStats();   // 主进程刚注入了最新字节数
     var cfg = settingsSnapshot();
@@ -5976,6 +6564,8 @@
         switch: null,
         switchPage: null,
         paneOpen: null, panelQuiet: 0,
+        // v0.4.6：归因字段 schema 稳定；自禁用不读 DOM。
+        mask: null, self: null, jump: null, nav: null, storm: null, host: hostOf(),
         ver: VERSION, updateCheck: 0, updateAuto: 0,
         restart: state.restartRequested ? 1 : 0,
       });
@@ -6016,6 +6606,8 @@
         // v0.4.4：暂停期间页计数继续累加，但样本暂停上报（与切换归因同口径）。
         switchPage: null,
         paneOpen: null, panelQuiet: 0,
+        // v0.4.6：暂停期间不读 DOM、不累计，五个归因字段为 null。
+        mask: null, self: null, jump: null, nav: null, storm: null, host: hostOf(),
         ver: VERSION, updateCheck: pausedAsk.ask, updateAuto: pausedAsk.auto,
         restart: state.restartRequested ? 1 : 0,
       });
@@ -6107,6 +6699,14 @@
         // v0.3.5：P0 的窗口上下文 + O5 是否正在生效；未检测到侧栏时 paneOpen=null。
         paneOpen: paneDetected ? !!paneOpen : null,
         panelQuiet: panelQuietActive() ? 1 : 0,
+        // v0.4.6：宿主版本、遮罩项自检、插件自身回调计时、画面跳动与左栏归因、风暴期。
+        // navSnapshot 有采样副作用（每次采集读一次左栏顺序），必须恰好调用一次。
+        host: hostOf(),
+        mask: maskSnapshot(),
+        self: selfSnapshot(),
+        jump: jumpSnapshot(),
+        nav: navSnapshot(),
+        storm: stormSnapshot(),
         ver: VERSION,
         updateCheck: askUpdate,
         updateAuto: askAuto,
@@ -6123,6 +6723,7 @@
         pane: null, refocus: null, laf: null, pace: null,
         timer: null, switch: null,
         switchPage: null,
+        mask: null, self: null, jump: null, nav: null, storm: null, host: hostOf(),
         paneOpen: null, panelQuiet: 0, ver: VERSION,
         updateCheck: askUpdate,
         updateAuto: askAuto,
@@ -6147,6 +6748,11 @@
       // v0.4.0 T1：count/max 也是周期口径；明细环保留，靠版本号避免重复发送。
       timerCount = 0;
       timerMax = 0;
+      // v0.4.6：自身计时、跳动、左栏的周期计数同样在 finally 清零；环保留。
+      selfCount = 0;
+      selfMax = 0;
+      jumpStat = { n: 0, max: 0, follow: 0, loadOlder: 0, bottom: 0, other: 0 };
+      navStat = { reorder: 0, moved: 0, scrollJump: 0, maxPx: 0 };
     }
   };
 
@@ -6194,6 +6800,12 @@
       maskAttr: (function () {
         try { return document.documentElement.getAttribute("data-lagfix-scroll"); } catch (e) { return null; }
       })(),
+      // v0.4.6：只读摘要（-1 未判断 / 0 无 / 1 有）。
+      maskState: maskState,
+      storm: { wanted: stormWanted(), active: stormActive, hits: stormHits, ring: stormRing.length },
+      jump: { wanted: jumpWanted(), records: jumpRing.length },
+      navRecords: navRing.length,
+      selfRecords: selfRing.length,
       errs: state.errCount,
     };
   };
@@ -6224,6 +6836,22 @@
       switchBackfillAt -= d;
       return 1;
     },
+    // v0.4.6 冒烟专用：把风暴期时间环整体前移，验证 10 秒窗口与 <3 帧退出而不真等。
+    ageStorm: function (ms) {
+      var d = Number(ms) || 0;
+      if (!(d > 0)) return 0;
+      for (var i = 0; i < stormRing.length; i++) stormRing[i] -= d;
+      return stormRing.length;
+    },
+    // v0.4.6 冒烟专用：把遮罩自检的判断时间前移，验证 60 秒复核而不真等。
+    ageMaskProbe: function (ms) {
+      if (!maskCheckedAt) return 0;
+      maskCheckedAt -= Number(ms) || 0;
+      return 1;
+    },
+    // v0.4.6 冒烟专用：按插件定时回调的方式包一层，直接验证包装沿用原函数名、
+    // 不改 this / 返回值、不吞异常。返回的函数只有被调用且观测开着时才可能计时。
+    selfWrap: function (fn) { return selfWrap(fn); },
     // 冒烟专用：触发自禁用终态，验证观测/包装/窗口/计数都被收干净。
     // 只供 tests/observe_smoke.mjs 使用；正常用户路径不会调用。
     disable: function (reason) {
