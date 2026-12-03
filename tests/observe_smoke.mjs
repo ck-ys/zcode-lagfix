@@ -33,16 +33,20 @@ const nodes = new Map();
 
 function listenBag(el) {
   el._listeners = {};
+  // 记下每个监听登记时的 capture 标记：验证文档级监听挂在捕获阶段。
+  el._capture = new Map();
   // 与浏览器一致：同一 (type, fn, capture) 重复 add 不叠加，否则开关反复
   // 应用会让滚动/按键回调被调用多次、计数翻倍。
-  el.addEventListener = (t, fn) => {
+  el.addEventListener = (t, fn, opts) => {
     const a = (el._listeners[t] = el._listeners[t] || []);
     if (a.indexOf(fn) < 0) a.push(fn);
+    el._capture.set(fn, opts === true || !!(opts && opts.capture));
   };
   el.removeEventListener = (t, fn) => {
     const a = el._listeners[t] || [];
     const i = a.indexOf(fn);
     if (i >= 0) a.splice(i, 1);
+    el._capture.delete(fn);
   };
 }
 
@@ -674,6 +678,46 @@ try {
   check("v0.4.6 消息层不存在时为未判断（null）",
     window.__lagfixDiag().maskState === -1 && collect().mask === null && maskAttr() === null,
     JSON.stringify({ state: window.__lagfixDiag().maskState, mask: collect().mask }));
+  // 判断不出不能锁满 60 秒：没有时间线时判断过一次（未判断）之后，消息层回来、用户
+  // 一秒多以后才滚动，必须重新判断——否则旧宿主上这段时间的遮罩项会静默失效。
+  let layerQueries = 0;
+  const prevQS = documentStub.querySelector;
+  documentStub.querySelector = function (sel) {
+    if (String(sel).includes("data-v4-timeline-message-layer")) layerQueries++;
+    return prevQS(sel);
+  };
+  try {
+    // 1 秒内不反复重试：每次滚动都排一帧去查文档等于给滚动热路径加固定开销。
+    // （上一步刚判断过一次，此时距那次判断只有几毫秒。）
+    layerQueries = 0;
+    for (let i = 0; i < 3; i++) { dispatchScroll(timelineEl); driveFrame(performance.now()); }
+    check("v0.4.6 判断不出后 1 秒内不反复重试", layerQueries === 0, `queries=${layerQueries}`);
+    // 旧宿主：面板重建时还没有时间线（判断不出），一秒多以后消息层在、用户滚动 → 属性要回来。
+    messageLayerEl = maskLayer;
+    maskLayer.isConnected = true;
+    computedStyles = new Map([[maskLayer, { maskImage: "linear-gradient(black, transparent)" }]]);
+    window.__lagfixTest.ageMaskProbe(1100);   // 距那次「判断不出」只过了 1.1 秒，远不到 60 秒
+    layerQueries = 0;
+    dispatchScroll(timelineEl);
+    driveFrame(performance.now());
+    check("v0.4.6 判断不出后 1 秒就重新判断，旧宿主的遮罩项不用等 60 秒",
+      layerQueries === 1 && window.__lagfixDiag().maskState === 1 && maskAttr() === "1",
+      JSON.stringify({ queries: layerQueries, state: window.__lagfixDiag().maskState, attr: maskAttr() }));
+    await wait(220);                          // 让 180ms 定时器自然结束，不影响后面的定时器计数
+    check("v0.4.6 重新生效后的遮罩属性停滚后照常移除", maskAttr() === null, `attr=${maskAttr()}`);
+    // 回到「文档里没有消息层、刚判断过」的形态，交给下面的用例。
+    messageLayerEl = null;
+    maskLayer.isConnected = false;
+    computedStyles = null;
+    layer2.isConnected = false;
+    window.__lagfixTest.ageMaskProbe(61000);
+    dispatchScroll(timelineEl);
+    driveFrame(performance.now());
+    check("v0.4.6 消息层又不在时回到未判断", window.__lagfixDiag().maskState === -1,
+      `state=${window.__lagfixDiag().maskState}`);
+  } finally {
+    documentStub.querySelector = prevQS;
+  }
 
   // 读不到计算样式：保持未判断，不能把「没读到」说成「宿主已移除」。
   messageLayerEl = maskLayer;
@@ -702,6 +746,61 @@ try {
   await wait(220);
 } finally {
   window.setTimeout = realSetTimeout;
+}
+
+console.log("-- v0.4.6 5.1：暂停观测时遮罩项一并收起，暂停期间不再自检 --");
+{
+  // 这里的 SETTINGS_KEY 常量在下面才声明（暂时性死区），直接写字面量。
+  const KEY = "lagfix.settings.v1";
+  const setS = (patch) => {
+    localStorage.setItem(KEY, JSON.stringify(
+      { ...JSON.parse(localStorage.getItem(KEY) || "{}"), ...patch }));
+    (window._listeners.storage || []).forEach((fn) => fn({ key: KEY }));
+  };
+  let reads = 0;
+  Object.defineProperty(maskLayer, "_computed", {
+    get() { reads++; return { maskImage: "linear-gradient(black, transparent)" }; }, configurable: true,
+  });
+  // 1) 在途的自检请求：滚动排了一帧还没跑，这时暂停 → 那一帧不再读文档、不写属性。
+  window.__lagfixTest.ageMaskProbe(61000);
+  dispatchScroll(timelineEl);
+  setS({ observe: false });
+  driveFrame(performance.now());
+  check("v0.4.6 暂停时取消在途的遮罩自检：那一帧不再读文档、不写属性",
+    reads === 0 && maskAttr() === null && window.__lagfixDiag().maskState === -1,
+    JSON.stringify({ reads, attr: maskAttr(), state: window.__lagfixDiag().maskState }));
+  // 2) 属性与 180ms 定时器立即清掉，不等定时器自然到期。
+  setS({ observe: true });
+  reads = 0;
+  window.__lagfixTest.ageMaskProbe(61000);
+  dispatchScroll(timelineEl);
+  driveFrame(performance.now());
+  check("（对照）恢复后旧宿主的属性回来", reads === 1 && maskAttr() === "1",
+    JSON.stringify({ reads, attr: maskAttr() }));
+  setS({ observe: false });
+  check("v0.4.6 暂停时立即摘掉遮罩属性（不等 180ms）", maskAttr() === null, `attr=${maskAttr()}`);
+  check("v0.4.6 暂停后自检回到未判断", window.__lagfixDiag().maskState === -1,
+    `state=${window.__lagfixDiag().maskState}`);
+  // 3) 暂停期间打开设置面板（重建面板）不排自检：暂停期间不读文档。
+  reads = 0;
+  window.__lagfixSettings();
+  driveFrame(performance.now());
+  check("v0.4.6 暂停期间重建面板不排遮罩自检（不读文档、不写属性）",
+    reads === 0 && maskAttr() === null, JSON.stringify({ reads, attr: maskAttr() }));
+  // 恢复：下一次滚动重新判断，旧宿主的遮罩项照常生效。
+  setS({ observe: true });
+  reads = 0;
+  window.__lagfixTest.ageMaskProbe(61000);
+  dispatchScroll(timelineEl);
+  driveFrame(performance.now());
+  check("v0.4.6 恢复观测后下一次滚动重新判断为「有」，属性回来",
+    reads === 1 && window.__lagfixDiag().maskState === 1 && maskAttr() === "1",
+    JSON.stringify({ reads, state: window.__lagfixDiag().maskState, attr: maskAttr() }));
+  await wait(220);
+  // 收尾：Esc 关面板，避免影响后续角标/面板用例。
+  (documentStub._listeners.keydown || []).forEach((fn) => fn({
+    key: "Escape", target: documentStub.getElementById("lagfix-settings-panel"), stopPropagation() {},
+  }));
 }
 
 console.log("-- O1 滚动帧窗口：只统计滚动后 200ms 内的帧 --");
@@ -3971,6 +4070,12 @@ await wait(60);
   check("v0.4.6 主进程没写宿主版本时 host 为 null", v.host === null, JSON.stringify(v.host));
   window.__lagfixHost = "4.1.2";
   check("v0.4.6 主进程前置片段写入后样本带 host", collect().host === "4.1.2");
+  window.__lagfixHost = "4.1.2-" + "x".repeat(80);
+  check("v0.4.6 样本里的宿主版本最多 32 个字符",
+    collect().host === ("4.1.2-" + "x".repeat(80)).slice(0, 32), JSON.stringify(collect().host));
+  window.__lagfixHost = "";
+  check("v0.4.6 宿主版本是空串时样本 host 为 null", collect().host === null);
+  window.__lagfixHost = "4.1.2";
   const idle = collect();               // 紧跟一次采集：周期计数全 0，是最小的正常样本
   const stripped = { ...idle };
   ["mask", "self", "jump", "nav", "storm", "host"].forEach((k) => delete stripped[k]);
@@ -3988,7 +4093,19 @@ await wait(60);
     Object.assign({}, JSON.parse(localStorage.getItem(SETTINGS_KEY)), { jumpDiagOn: "yes" })));
   (window._listeners.storage || []).forEach((fn) => fn({ key: SETTINGS_KEY }));
   check("v0.4.6 非布尔值不会被合并进设置", collect().settings.jumpDiagOn === false);
+  const kdNoJump = new Set(documentStub._listeners.keydown || []);
   writeSettings({ jumpDiagOn: true, stormGuardOn: false });
+  // 四个输入监听挂在捕获阶段：宿主或别的脚本在目标上 stopPropagation() 时，冒泡阶段
+  // 到不了 document，用户自己的滚动会被记成「跳动」。捕获阶段先于任何目标处理器执行。
+  {
+    const cap = (type) => (documentStub._listeners[type] || []).map((fn) => !!documentStub._capture.get(fn));
+    const addedKeydown = (documentStub._listeners.keydown || []).filter((fn) => !kdNoJump.has(fn));
+    check("v0.4.6 四个输入监听挂在捕获阶段（宿主拦截冒泡时也记得到输入）",
+      ["wheel", "touchstart", "pointerdown"].every((t) => cap(t).length === 1 && cap(t)[0] === true)
+        && addedKeydown.length === 1 && documentStub._capture.get(addedKeydown[0]) === true,
+      JSON.stringify({ wheel: cap("wheel"), touchstart: cap("touchstart"),
+        pointerdown: cap("pointerdown"), addedKeydown: addedKeydown.length }));
+  }
 }
 
 console.log("-- v0.4.6 5.2：长帧明细补 fn / type / preMs / renderMs --");
@@ -4038,6 +4155,38 @@ console.log("-- v0.4.6 5.2：长帧明细补 fn / type / preMs / renderMs --");
     e0 && Object.keys(e0).sort().join() === "fn,ms,preMs,renderMs,scripts,sinceCommit,sinceFlush,sinceNotify,sinceScroll,src,styleMs,t,type",
     Object.keys(e0 || {}).sort().join());
 }
+// 去重指纹要包含新字段与脚本身份：环满时挤进来一条「只有函数名 / 样式布局起点 / 脚本来源不同」的记录，
+// 不能被「未变化发 []」吞掉。
+{
+  const realNow = Date.now;
+  const mkE = (patch) => Object.assign({ startTime: 6000, duration: 180, styleAndLayoutStart: 6100, scripts: [
+    { sourceURL: "", invoker: "setTimeout", duration: 50, forcedStyleAndLayoutDuration: 0,
+      sourceFunctionName: "alpha", invokerType: "user-callback" }] }, patch);
+  const variants = [
+    ["函数名", mkE({ scripts: [{ sourceURL: "", invoker: "setTimeout", duration: 50, invokerType: "user-callback",
+      sourceFunctionName: "beta" }] })],
+    ["样式布局起点", mkE({ styleAndLayoutStart: 6150 })],
+    ["脚本来源", mkE({ scripts: [{ sourceURL: "file:///x/other.js", invoker: "setTimeout", duration: 50,
+      sourceFunctionName: "alpha", invokerType: "user-callback" }] })],
+  ];
+  try {
+    Date.now = () => 1700000000000;           // 同一毫秒：旧字段全部相同，只剩新字段 / 脚本能区分
+    fireLoAF(Array.from({ length: 10 }, () => mkE({})));
+  } finally { Date.now = realNow; }
+  const full = collect().laf.detail;
+  check("v0.4.6 去重指纹前置：环满 10 条随样本发出", Array.isArray(full) && full.length === 10,
+    JSON.stringify(full && full.length));
+  for (const [label, changed] of variants) {
+    try {
+      Date.now = () => 1700000000000;
+      fireLoAF([changed]);                     // 挤掉最旧一条；按旧字段算指纹完全不变
+    } finally { Date.now = realNow; }
+    const after = collect().laf.detail;
+    check(`v0.4.6 去重指纹包含新字段与脚本身份：只换了${label}也会重发明细`,
+      Array.isArray(after) && after.length === 10 && JSON.stringify(after) !== JSON.stringify(full),
+      JSON.stringify(after && after.map((d) => [d.fn, d.preMs, d.scripts[0].src])));
+  }
+}
 
 console.log("-- v0.4.6 5.2：插件自身回调计时 --");
 {
@@ -4064,6 +4213,23 @@ console.log("-- v0.4.6 5.2：插件自身回调计时 --");
     s2.count === 0 && s2.max === 0 && JSON.stringify(s2.detail) === "[]", JSON.stringify(s2));
   await wait(1100);    // 角标定时器每秒跑一次，正常远低于 16ms
   check("v0.4.6 低于 16ms 的回调不记", collect().self.count === 0);
+  // 包装的契约直接断言（规格 §3.4）：沿用原函数名、不改 this / 返回值、不吞异常。
+  // 名字一旦变成包装函数名，长帧明细与报告里的「回调名前 3」就全是 wrapped。
+  {
+    const wrap46 = window.__lagfixTest.selfWrap;
+    const named46 = wrap46(function namedForWrap46(a, b) { return a + b; });
+    check("v0.4.6 自身计时包装沿用原函数名", named46.name === "namedForWrap46", String(named46.name));
+      const ctx46 = { base: 10 };
+      const withThis46 = wrap46(function (a) { return this.base + a; });
+      let gotThis46 = "threw";
+      try { gotThis46 = withThis46.call(ctx46, 5); } catch (e) { gotThis46 = "threw: " + ((e && e.message) || e); }
+      check("v0.4.6 自身计时包装不改 this 与返回值", gotThis46 === 15, String(gotThis46));
+    let msg46 = "";
+    try {
+      wrap46(function boom46() { throw new Error("wrap-boom"); })();
+    } catch (e) { msg46 = (e && e.message) || String(e); }
+    check("v0.4.6 自身计时包装不吞异常", msg46 === "wrap-boom", msg46);
+  }
 }
 
 console.log("-- v0.4.6 5.3：画面跳动归因 --");
@@ -4153,6 +4319,13 @@ scrollJump(3800);                 // 向下 2800px，距底部 400px
 check("v0.4.6 向下的长位移不在底部仍是 other", jumpLast().kind === "other");
 scrollJump(4050);                 // 向下 250px，距底部 150px：不够近
 check("v0.4.6 向下但距底部超过 8px 记为 other", jumpLast().kind === "other");
+scrollJump(1000);
+scrollJump(4160);                 // 向下 3160px，距底部 40px：超出 8px 余量
+check("v0.4.6 距底部 40px（超过余量）不记为 bottom", jumpLast().kind === "other");
+scrollJump(1000);
+scrollJump(4192);                 // 向下，距底部正好 8px：余量不含等号
+check("v0.4.6 距底部正好 8px 不记为 bottom", jumpLast().kind === "other");
+scrollJump(1000);                 // 回到远处，下一条用例从这里向下跳
 await s3.store.loadOlder();
 scrollJump(4195);
 check("v0.4.6 loadOlder 优先于 bottom", jumpLast().kind === "loadOlder");
@@ -4184,6 +4357,26 @@ for (let i = 0; i < 14; i++) { jumpEl2.scrollTop += 200; dispatchScroll(jumpEl2)
   const j = jumpOf();
   check("v0.4.6 跳动环最多 10 条", j.n === 14 && Array.isArray(j.detail) && j.detail.length === 10,
     `n=${j.n} detail=${j.detail && j.detail.length}`);
+}
+// 分屏：两个时间线容器交错滚动时各自保留基线，不会因为对方滚了一下就比较不了。
+{
+  const mkPane = (top) => {
+    const el = makeEl("div");
+    el.setAttribute("data-v4-timeline-scroll", "true");
+    el.scrollHeight = 5000;
+    el.clientHeight = 800;
+    el.scrollTop = top;
+    return el;
+  };
+  const paneA = mkPane(1000);
+  const paneB = mkPane(2000);
+  dispatchScroll(paneA); dispatchScroll(paneB);      // 各自建基线
+  paneA.scrollTop = 1300; dispatchScroll(paneA);      // A 跳 300（中间 B 滚过）
+  check("v0.4.6 分屏时 A 容器的跳动照常记录", jumpOf().n === 1, JSON.stringify(jumpOf()));
+  paneB.scrollTop = 2300; dispatchScroll(paneB);      // B 跳 300
+  check("v0.4.6 分屏时 B 容器的跳动照常记录", jumpOf().n === 1, JSON.stringify(jumpOf()));
+  paneA.scrollTop = 1600; dispatchScroll(paneA);      // A 再跳 300，中间隔着 B 的滚动
+  check("v0.4.6 别的容器滚过之后 A 的基线不丢", jumpOf().n === 1, JSON.stringify(jumpOf()));
 }
 
 // 关开关：四个输入监听、跳动环、左栏环、仅为它保留的 scroll 监听。
@@ -4226,6 +4419,22 @@ for (let i = 0; i < 14; i++) { jumpEl2.scrollTop += 200; dispatchScroll(jumpEl2)
   noJump("v0.4.6 重新开启后第一次滚动只建基线");
   writeSettings({ scrollDiagOn: true, maskOffOnScroll: true, sessionDiagOn: true, lafCtxOn: true });
   await wait(60);
+}
+// 成功补页的时刻随跳动基线一起清：关再开之后 500ms 内的跳动不能被算成「紧跟补页」。
+{
+  await s3.store.loadOlder();                 // 成功补页完成：此后 500ms 内的跳动本来归 loadOlder
+  scrollJump(1300);
+  check("v0.4.6（对照）补页后 500ms 内的跳动记为 loadOlder",
+    jumpOf().n === 1 && lastJump().kind === "loadOlder", JSON.stringify(jumpCache.slice(-1)));
+  await s3.store.loadOlder();
+  writeSettings({ jumpDiagOn: false });
+  writeSettings({ jumpDiagOn: true });
+  scrollJump(1000);
+  noJump("v0.4.6 关再开之后第一次滚动只建基线");
+  scrollJump(1300);
+  check("v0.4.6 关再开之后补页时刻一并清掉，跳动不再算「紧跟补页」",
+    jumpOf().n === 1 && lastJump().kind === "other", JSON.stringify(jumpCache.slice(-1)));
+  await wait(520);                            // 让补页时刻过期，不带入后面的用例
 }
 
 console.log("-- v0.4.6 5.7：左栏只读观测 --");
@@ -4311,7 +4520,20 @@ console.log("-- v0.4.6 5.7：左栏只读观测 --");
     navScroller.scrollTop = 120;
     setNav(navNow46);
     check("v0.4.6 滚动位置变化不足 32px 不计", navOf().scrollJump === 0);
-    navScroller.scrollTop = undefined;       // 滚动容器读不到位置
+    // 宿主的滚动容器也可能是 overflow-y: scroll：缓存的容器不再包含条目时，按同样算法向上重新找到它。
+    const navScroller2 = makeEl("div");
+    navScroller2._overflowY = "scroll";
+    navScroller2.scrollTop = 60;
+    // 真实 DOM 里 appendChild 会把节点从旧父节点摘走；测试桩不会，这里手动摘，缓存的旧容器才算失效。
+    navScroller.removeChild(navWrap);
+    navScroller2.appendChild(navWrap);
+    setNav(navNow46);
+    {
+      const n = navOf();
+      check("v0.4.6 滚动容器是 overflow-y: scroll 时也能重新找到（位置 120→60 计一次跳变）",
+        n.scrollJump === 1 && n.maxPx === 60 && n.reorder === 0, JSON.stringify(n));
+    }
+    navScroller2.scrollTop = undefined;   // 滚动容器读不到位置
     setNav(["key-epsilon-5", "key-gamma-3", "key-delta-4", "key-beta-2"]);
     {
       const n = navOf();
@@ -4631,11 +4853,15 @@ check("自禁用样本 focus/webview 均为 null",
   JSON.stringify({ focus: collect().focus, webview: collect().webview }));
 {
   const c46 = collect();
-  check("v0.4.6 自禁用后新开关在内存里关闭、样本新字段为 null",
-    c46.settings.stormGuardOn === false && c46.jump === null && c46.nav === null
+  // 实验项 stormGuardOn 在内存里关掉；诊断项 jumpDiagOn 保持用户原值（dead 下本来就不生效，
+  // 样本照常为 null）；宿主版本照带，排查时才看得出这份日志来自哪个宿主。
+  check("v0.4.6 自禁用后实验开关在内存里关闭、诊断开关保持原值，样本新字段为 null",
+    c46.settings.stormGuardOn === false && c46.settings.jumpDiagOn === true
+      && c46.jump === null && c46.nav === null
       && c46.storm === null && c46.mask === null && c46.self === null,
-    JSON.stringify({ s: c46.settings.stormGuardOn, j: c46.jump, nav: c46.nav,
-      st: c46.storm, m: c46.mask, self: c46.self }));
+    JSON.stringify({ s: c46.settings.stormGuardOn, j: c46.settings.jumpDiagOn, jump: c46.jump,
+      nav: c46.nav, st: c46.storm, m: c46.mask, self: c46.self }));
+  check("v0.4.6 自禁用样本照带宿主版本", c46.host === "4.1.2", JSON.stringify(c46.host));
 }
 check("v0.4.6 自禁用移除四个输入监听并清空跳动/左栏/自身计时/风暴期/遮罩自检",
   (documentStub._listeners.wheel || []).length === 0

@@ -74,6 +74,11 @@ function createInstance(files, deny, opts) {
   const codes = [];                   // 注入/采集时传给 executeJavaScript 的代码
   const appHandlers = {};
   let pumpCb = null;
+  // 接下来这么多次落盘 / 改名抛错（模拟文件被占用、权限不足等一次性失败）。
+  // 落盘失败可以限定文件名：log() 自己也经 appendFile 写 main.log，不能被误伤。
+  let appendFailures = (opts && opts.failAppend) || 0;
+  let appendFailName = (opts && opts.failAppendName) || null;
+  let renameFailures = (opts && opts.failRename) || 0;
 
   const fsStub = {
     mkdirSync() {},
@@ -130,6 +135,10 @@ function createInstance(files, deny, opts) {
     promises: {
       appendFile(p, text) {
         const n = base(p);
+        if (appendFailures > 0 && (!appendFailName || n === appendFailName)) {
+          appendFailures--;
+          return Promise.reject(Object.assign(new Error("EBUSY " + p), { code: "EBUSY" }));
+        }
         appended.push([n, String(text)]);
         // 真实 appendFile 在文件不存在时会创建它；轮转测试依赖这一点。
         const f = map.get(n);
@@ -141,13 +150,27 @@ function createInstance(files, deny, opts) {
         const f = map.get(base(p));
         return f ? Promise.resolve({ size: f.size }) : Promise.reject(enoent(p));
       },
-      rename(from, to) { fsStub.renameSync(from, to); return Promise.resolve(); },
+      rename(from, to) {
+        // 真实 rename 在线程池上执行，晚于同一轮里别的窗口的 stat：延后一拍再真正改名，
+        // 这样「两个窗口同一轮都看到超限」的时序才复现得出来。
+        return new Promise((resolve, reject) => {
+          setTimeout(() => {
+            if (renameFailures > 0) {
+              renameFailures--;
+              reject(Object.assign(new Error("EPERM " + to), { code: "EPERM" }));
+              return;
+            }
+            try { fsStub.renameSync(from, to); resolve(); } catch (e) { reject(e); }
+          }, 0);
+        });
+      },
     },
   };
 
   const httpsStub = { get() { throw new Error("本测试不应联网"); } };
-  const wc = {
-    id: 3,
+  // 再开一个窗口：与主窗口同一轮采集、各自追加一条样本（轮转竞争要用两个窗口才复现得出来）。
+  const mkWc = (id) => ({
+    id,
     isDestroyed: () => false,
     getType: () => "window",
     isLoadingMainFrame: () => false,
@@ -159,7 +182,9 @@ function createInstance(files, deny, opts) {
       }
       return Promise.resolve();
     },
-  };
+  });
+  const wc = mkWc(3);
+  const wins = [{ webContents: wc }];
   const getVersion = appOpts.hostVersion === "none" ? undefined : () => {
     if (appOpts.hostVersion === "throw") throw new Error("version unavailable");
     return appOpts.hostVersion;
@@ -171,7 +196,7 @@ function createInstance(files, deny, opts) {
       quit() {},
       getVersion,
     },
-    BrowserWindow: { getAllWindows: () => [{ webContents: wc }] },
+    BrowserWindow: { getAllWindows: () => wins.slice() },
     webContents: { getAllWebContents: () => [] },
   };
 
@@ -212,6 +237,9 @@ function createInstance(files, deny, opts) {
     emitApp(ev, ...args) { if (appHandlers[ev]) appHandlers[ev](...args); },
     setLstatHook(fn) { lstatHook = fn; },
     setLstatError(name, err) { lstatErrors.set(name, err); },
+    addWindow(id) { const w = mkWc(id); wins.push({ webContents: w }); return w; },
+    failAppend(n, name) { appendFailures = n; appendFailName = name || null; },
+    failRename(n) { renameFailures = n; },
     totalBytes() {
       let t = 0;
       for (const [, f] of map) t += f.size;
@@ -523,12 +551,109 @@ const old = 3 * 86400000;              // 3 天前
     check("v0.4.6 已有的归档一个都没被覆盖",
       Array.from({ length: 999 }, (_, k) => k + 1).every((i) => inst.files.get(today + "." + i).size === 1024));
     check("v0.4.6 写了一条「序号已排满」的运行日志",
-      inst.logs.filter((l) => /日志归档序号已排满/.test(l)).length === 1, inst.logs.join(" | "));
+      inst.logs.filter((l) => /日志归档序号已排满或读不到运行目录/.test(l)).length === 1, inst.logs.join(" | "));
     inst.collect({ collectSec: 5, logMaxMB: 1000 });
     await wait(20);
     check("v0.4.6 同一个文件再次超限时不重复告警",
-      inst.logs.filter((l) => /日志归档序号已排满/.test(l)).length === 1 && inst.renamed.length === 0,
+      inst.logs.filter((l) => /日志归档序号已排满或读不到运行目录/.test(l)).length === 1 && inst.renamed.length === 0,
       inst.logs.join(" | "));
+  }
+
+  console.log("-- v0.4.6 多窗口：同一轮两个窗口都超限时只轮转一次，不覆盖、不报失败 --");
+  {
+    const today = todayName();
+    const inst = createInstance([{ name: today, mb: 6, ageMs: 1000 }]);
+    inst.addWindow(7);
+    inst.collect({ collectSec: 5, logMaxMB: 50 });       // 两个窗口同一轮各追加一条
+    await wait(40);
+    const lines = inst.appended.filter(([n]) => n === today).map(([, t]) => t.length);
+    check("v0.4.6 同一轮两个窗口只轮转一次（.1）",
+      inst.renamed.length === 1 && inst.renamed[0][1] === today + ".1", JSON.stringify(inst.renamed));
+    check("v0.4.6 .1 保留原来的 6MB，没有被后到的改名覆盖",
+      inst.files.has(today + ".1") && inst.files.get(today + ".1").size === 6 * MB
+        && inst.overwritten.length === 0,
+      JSON.stringify({ size: inst.files.get(today + ".1") && inst.files.get(today + ".1").size,
+        overwritten: inst.overwritten }));
+    check("v0.4.6 两条样本都写进了轮转后的当前文件",
+      lines.length === 2 && inst.files.get(today).size === lines.reduce((a, b) => a + b, 0),
+      JSON.stringify({ lines: lines.length, size: inst.files.get(today) && inst.files.get(today).size }));
+    check("v0.4.6 没有写「日志轮转失败」",
+      !inst.logs.some((l) => /日志轮转失败/.test(l)), inst.logs.join(" | "));
+  }
+
+  console.log("-- v0.4.6 轮转序号只增不复用：清理删掉最旧的归档后，新归档不占用它让出的序号 --");
+  {
+    const today = todayName();
+    // .1 已被预算清理删掉（按修改时间最旧先删），剩下的是更早的 .2、.3。
+    const inst = createInstance([
+      { name: today, mb: 6, ageMs: 1000 },
+      { name: today + ".3", mb: 5, ageMs: 30 * 60 * 1000 },
+      { name: today + ".2", mb: 5, ageMs: 60 * 60 * 1000 },
+    ]);
+    inst.collect({ collectSec: 5, logMaxMB: 100 });
+    await wait(20);
+    check("v0.4.6 最大序号是 .3 时新归档是 .4（不复用被删掉的 .1，序号始终代表新旧）",
+      JSON.stringify(inst.renamed) === JSON.stringify([[today, today + ".4"]])
+        && inst.files.get(today + ".4").size === 6 * MB
+        && inst.files.get(today + ".2").size === 5 * MB && inst.files.get(today + ".3").size === 5 * MB
+        && inst.overwritten.length === 0,
+      JSON.stringify({ renamed: inst.renamed, names: Array.from(inst.files.keys()) }));
+    inst.files.get(today).size = 6 * MB;
+    inst.collect({ collectSec: 5, logMaxMB: 100 });
+    await wait(20);
+    check("v0.4.6 再轮转一次是 .5",
+      inst.renamed.length === 2 && inst.renamed[1][1] === today + ".5" && inst.overwritten.length === 0,
+      JSON.stringify(inst.renamed));
+    // 目录里有同前缀但不是归档的文件（.bak、位数不同的序号）：下一个序号只看纯数字后缀。
+    const mixed = createInstance([
+      { name: today, mb: 6, ageMs: 1000 },
+      { name: today + ".2.bak", mb: 1, ageMs: 1000 },
+      { name: today + ".07", mb: 1, ageMs: 1000 },
+    ]);
+    mixed.collect({ collectSec: 5, logMaxMB: 100 });
+    await wait(20);
+    check("v0.4.6 同前缀的非归档文件不算序号：.07 之后的新归档是 .8，.2.bak 不动",
+      mixed.renamed.length === 1 && mixed.renamed[0][1] === today + ".8"
+        && mixed.files.has(today + ".2.bak") && mixed.files.has(today + ".07")
+        && mixed.overwritten.length === 0,
+      JSON.stringify({ renamed: mixed.renamed, names: Array.from(mixed.files.keys()) }));
+  }
+
+  console.log("-- v0.4.6 落盘链的失败路径：一次失败不停掉后面的落盘 --");
+  {
+    const today = todayName();
+    const inst = createInstance([{ name: today, mb: 0.1, ageMs: 1000 }]);
+    inst.failAppend(1, today);
+    inst.collect({ collectSec: 5, logMaxMB: 50 });
+    await wait(20);
+    check("v0.4.6 落盘失败写一条运行日志",
+      inst.logs.filter((l) => /日志落盘失败/.test(l)).length === 1, inst.logs.join(" | "));
+    check("v0.4.6 失败的那一条没有写进去", !inst.appended.some(([n]) => n === today));
+    inst.collect({ collectSec: 5, logMaxMB: 50 });
+    await wait(20);
+    check("v0.4.6 落盘失败后下一条样本照常写入（一次失败不让整条链停摆）",
+      inst.appended.filter(([n]) => n === today).length === 1, JSON.stringify(inst.appended.map(([n]) => n)));
+    check("v0.4.6 失败日志不重复", inst.logs.filter((l) => /日志落盘失败/.test(l)).length === 1,
+      inst.logs.join(" | "));
+  }
+  {
+    const today = todayName();
+    const inst = createInstance([{ name: today, mb: 6, ageMs: 1000 }]);
+    inst.failRename(1);
+    inst.collect({ collectSec: 5, logMaxMB: 50 });
+    await wait(40);
+    const lineLen = inst.appended.filter(([n]) => n === today).map(([, t]) => t.length)
+      .reduce((a, b) => a + b, 0);
+    check("v0.4.6 改名失败时样本仍写进当前文件",
+      inst.renamed.length === 0 && lineLen > 0 && inst.files.get(today).size === 6 * MB + lineLen,
+      JSON.stringify({ renamed: inst.renamed, size: inst.files.get(today).size, lineLen }));
+    check("v0.4.6 改名失败写一条「日志轮转失败」",
+      inst.logs.filter((l) => /日志轮转失败/.test(l)).length === 1, inst.logs.join(" | "));
+    inst.collect({ collectSec: 5, logMaxMB: 50 });      // 当前文件仍超限：下一次照常轮转
+    await wait(40);
+    check("v0.4.6 改名失败后的下一次轮转照常进行（.1）",
+      inst.renamed.length === 1 && inst.renamed[0][1] === today + ".1" && inst.overwritten.length === 0,
+      JSON.stringify(inst.renamed));
   }
 
   console.log("-- v0.4.6 预算清理与 14 天清理：多代归档按最旧删除，当前文件不删 --");
@@ -645,6 +770,11 @@ const old = 3 * 86400000;              // 3 天前
     check("v0.4.6 语法预检不过的源码绝不注入",
       broken.codes.every((c) => !c.includes("this is not javascript")),
       JSON.stringify(broken.codes.map((c) => c.slice(0, 40))));
+    // 光是「没注入」还不够：得留下原因，排查时才看得出是脚本坏了而不是没走到注入。
+    check("v0.4.6 预检失败写进运行日志与 inject.log（不是静默跳过）",
+      broken.logs.some((l) => /observe 脚本不可用/.test(l))
+      && broken.appended.some(([n, t]) => n === "inject.log" && /ok=false why=observe-src-unavailable/.test(t)),
+      JSON.stringify({ logs: broken.logs.slice(0, 3), appended: broken.appended }));
   }
 
   console.log(`== 结果： ${fail ? "FAIL(" + fail + ")" : "PASS"} (${pass} passed) ==`);

@@ -261,6 +261,9 @@
   var TIMER_INVOKER_MAX = 120;
   // v0.4.6 5.1：遮罩项自检。宿主 4.x 的消息层已经没有遮罩，开关开着也不再写属性。
   var MASK_RECHECK_MS = 60000;     // 判断结果的有效期；只在滚动/面板重建时顺带复核，不新增定时器
+  // v0.4.6：判断不出（找不到消息层、读不到样式）时的重试间隔。不能沿用 60 秒：面板重建时
+  // 还没有时间线 → 判断不出，之后用户打开会话滚动，旧宿主的遮罩项会静默失效一分钟。
+  var MASK_RETRY_MS = 1000;
   var MESSAGE_LAYER_SEL = '[data-v4-timeline-message-layer="true"]';
   // v0.4.6 5.2：插件自身回调计时（函数名 + 毫秒，环 10 条）。
   var SELF_MIN_MS = 16;
@@ -561,8 +564,9 @@
   var jumpVersion = 0;
   var lastJumpVersion = -1;
   var jumpStat = { n: 0, max: 0, follow: 0, loadOlder: 0, bottom: 0, other: 0 };
-  var jumpLastEl = null;      // scrollTop 基线：只在同一个滚动容器内比较
-  var jumpLastTop = null;
+  // scrollTop 基线，按滚动容器各记一份：只在同一个容器内比较，分屏时两个容器
+  // 交错滚动也互不干扰（单份基线会被对方的滚动事件冲掉，分屏下永远比较不了）。
+  var jumpLast = new WeakMap();
   var lastLoadOlderOkAt = 0;  // performance.now()；成功补页完成时刻
   // 5.7 左栏只读观测。
   var navRing = [];           // [{t, moved, px}]，不含 key 原文
@@ -589,9 +593,9 @@
     jumpVersion++;
     lastJumpVersion = -1;
     jumpStat = { n: 0, max: 0, follow: 0, loadOlder: 0, bottom: 0, other: 0 };
-    jumpLastEl = null;
-    jumpLastTop = null;
+    jumpLast = new WeakMap();          // 换一张新表 = 所有容器的基线一并清掉
     lastInputAt = 0;
+    lastLoadOlderOkAt = 0;             // 补页时刻随基线一起清，否则重新开启后 500ms 内会误归「紧跟补页」
   }
   function resetNav() {
     navRing.length = 0;
@@ -1847,8 +1851,9 @@
   // 宿主 4.x 的消息层已经没有遮罩：开关开着也不再写 data-lagfix-scroll。判断在
   // 下一帧里读一次计算样式（样式本来就要在那一帧重算，不额外强制布局），
   // 不在滚动事件处理里同步执行，也不新增定时器。
+  // 暂停观测期间不读文档、不写属性：面板重建也不再排自检，恢复后下一次滚动重新判断。
   function maskWanted() {
-    return !!settings.maskOffOnScroll && !state.dead;
+    return !!(settings.maskOffOnScroll && settings.observe && !state.dead);
   }
   function cancelMaskProbe() {
     if (maskRaf) { try { cancelAnimationFrame(maskRaf); } catch (e) {} maskRaf = 0; }
@@ -1862,7 +1867,9 @@
   function scheduleMaskProbe() {
     if (!maskWanted() || maskRaf) return;
     var now = performance.now();
-    var stale = !maskCheckedAt || now - maskCheckedAt >= MASK_RECHECK_MS;
+    // 判断得出结果时 60 秒内复用；判断不出时最多每秒重试一次（不锁满 60 秒，也不逐帧查文档）。
+    var wait = maskState === -1 ? MASK_RETRY_MS : MASK_RECHECK_MS;
+    var stale = !maskCheckedAt || now - maskCheckedAt >= wait;
     var gone = !!maskEl && !maskEl.isConnected;
     if (!(stale || gone)) return;
     try { maskRaf = requestAnimationFrame(judgeMask); } catch (e) { maskRaf = 0; }
@@ -2040,6 +2047,9 @@
   // 时间线滚动容器相邻两次 scroll 事件的 scrollTop 相差 ≥120px，且前 200ms 没有
   // 滚轮/触摸/指针/滚动键输入 → 记一次跳动。四个输入监听只在内存里写一个时间戳，
   // 不记录、不上报任何输入内容。不改滚动位置、不拦截事件、不新增 rAF 和定时器。
+  // 监听挂在捕获阶段：宿主或别的脚本在目标上 stopPropagation() 时，冒泡阶段到不了
+  // document，用户自己的滚动就会被记成「跳动」（尚未在实机上确认宿主会这样拦截，
+  // 捕获阶段先于任何目标处理器执行，不依赖这个前提）。
   function jumpWanted() {
     return !!(settings.jumpDiagOn && settings.observe && !state.dead);
   }
@@ -2057,15 +2067,16 @@
   function setJumpInputListeners(on) {
     try {
       if (on) {
-        document.addEventListener("wheel", onJumpInput, { passive: true });
-        document.addEventListener("touchstart", onJumpInput, { passive: true });
-        document.addEventListener("pointerdown", onJumpInput, { passive: true });
-        document.addEventListener("keydown", onJumpKeydown, { passive: true });
+        document.addEventListener("wheel", onJumpInput, { passive: true, capture: true });
+        document.addEventListener("touchstart", onJumpInput, { passive: true, capture: true });
+        document.addEventListener("pointerdown", onJumpInput, { passive: true, capture: true });
+        document.addEventListener("keydown", onJumpKeydown, { passive: true, capture: true });
       } else {
-        document.removeEventListener("wheel", onJumpInput);
-        document.removeEventListener("touchstart", onJumpInput);
-        document.removeEventListener("pointerdown", onJumpInput);
-        document.removeEventListener("keydown", onJumpKeydown);
+        // 移除时的 capture 标记必须与登记时一致，否则摘不掉。
+        document.removeEventListener("wheel", onJumpInput, true);
+        document.removeEventListener("touchstart", onJumpInput, true);
+        document.removeEventListener("pointerdown", onJumpInput, true);
+        document.removeEventListener("keydown", onJumpKeydown, true);
       }
     } catch (e) {}
   }
@@ -2073,8 +2084,9 @@
     var st = el.scrollTop;
     if (typeof st !== "number" || !isFinite(st)) return;
     var now = performance.now();
-    if (jumpLastEl === el && jumpLastTop !== null) {
-      var delta = st - jumpLastTop;
+    var prev = jumpLast.get(el);
+    if (prev !== undefined) {
+      var delta = st - prev;
       var px = Math.abs(delta);
       if (px >= JUMP_MIN_PX && !(lastInputAt > 0 && now - lastInputAt <= JUMP_INPUT_MS)) {
         // 按顺序取第一个命中：跟随输出 → 刚补页 → 回到底部 → 其它。
@@ -2095,9 +2107,8 @@
         jumpVersion++;
       }
     }
-    // 容器换了元素就重置基线，不跨容器比较。
-    jumpLastEl = el;
-    jumpLastTop = st;
+    // 基线只记在自己的容器上：容器换了元素自然没有基线，不跨容器比较。
+    jumpLast.set(el, st);
   }
 
   // ---- v0.3.1 输入延迟：只采输入框内的按键，一次 closest，不拦截事件 ----
@@ -4773,7 +4784,7 @@
       try { window.open(url, "_blank", "noopener"); } catch (e) {}
     });
     c4.appendChild(rowEl("反馈问题",
-      "打开 GitHub 问题页；请附 /lagfix report 结果和日志文件夹里的 main.log、最近一个 observe-*.jsonl。日志只含指标，不含消息正文。",
+      "打开 GitHub 问题页；请附 /lagfix report 结果和日志文件夹里的 main.log、最近两三个 observe-*.jsonl（含 .1、.2 等归档）。日志只含指标，不含消息正文。",
       fbBtn));
     // 日志位置与预算：路径由主进程注入（window.__lagfixDataDir），
     // 上限随采集 payload 回传，由主进程执行删除/滚动。
@@ -6009,6 +6020,10 @@
       resetJump();
       resetNav();
       resetStorm();
+      // v0.4.6：暂停时摘掉遮罩属性、清 180ms 定时器与在途的自检请求，判断结果作废；
+      // 恢复后下一次滚动或面板重建重新判断。
+      setScrollMaskActive(false);
+      try { resetMaskProbe(); } catch (e) {}
       // v0.3.2：暂停期间不观察提交，但保留桶；恢复后重新同步。
       resetSessionCounts();
       try { if (sessionMO) sessionMO.disconnect(); } catch (e) {}
@@ -6256,7 +6271,14 @@
         + ":" + (d.src || "") + ":" + (d.sinceNotify == null ? "" : d.sinceNotify)
         + ":" + (d.sinceFlush == null ? "" : d.sinceFlush)
         + ":" + (d.sinceScroll == null ? "" : d.sinceScroll)
-        + ":" + (d.sinceCommit == null ? "" : d.sinceCommit));
+        + ":" + (d.sinceCommit == null ? "" : d.sinceCommit)
+        // v0.4.6：新字段也进指纹，只有函数名 / 触发类型 / 两段耗时不同的两条记录不会被当成没变化。
+        + ":" + (d.fn == null ? "" : d.fn) + ":" + (d.type == null ? "" : d.type)
+        + ":" + (d.preMs == null ? "" : d.preMs) + ":" + (d.renderMs == null ? "" : d.renderMs)
+        // 脚本身份（来源 / 调用点 / 耗时）也进指纹：只比较条数会把「同数量、不同来源」当成没变化。
+        + ":" + (d.scripts || []).map(function (s) {
+          return (s && s.src || "") + "~" + (s && s.invoker || "") + "~" + (s && s.ms || 0);
+        }).join(","));
     }
     return parts.join("|");
   }
@@ -6827,6 +6849,9 @@
       maskCheckedAt -= Number(ms) || 0;
       return 1;
     },
+    // v0.4.6 冒烟专用：按插件定时回调的方式包一层，直接验证包装沿用原函数名、
+    // 不改 this / 返回值、不吞异常。返回的函数只有被调用且观测开着时才可能计时。
+    selfWrap: function (fn) { return selfWrap(fn); },
     // 冒烟专用：触发自禁用终态，验证观测/包装/窗口/计数都被收干净。
     // 只供 tests/observe_smoke.mjs 使用；正常用户路径不会调用。
     disable: function (reason) {

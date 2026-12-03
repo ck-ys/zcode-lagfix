@@ -1184,13 +1184,19 @@ def main() -> int:
 
     base_t = 1730000000000
     day = "observe-20261203"
+
+    def write(d: Path, name: str, frows: list[dict]) -> None:
+        (d / name).write_text("\n".join(
+            json.dumps({"win": 1, "t": r.get("t", 1), "d": r}) for r in frows), "utf-8")
+
     with tempfile.TemporaryDirectory(prefix="lagfix-v046-sel-") as td:
         d = Path(td)
+        # 主进程的轮转是「下一个空闲序号」：.1 最早生成，.2、.10 依次更新；当前文件最新。
         plan = {
-            f"{day}.jsonl": mk(3, base_t + 10 ** 7),          # 当前文件：最新
-            f"{day}.jsonl.1": mk(50, base_t + 5 * 10 ** 6),    # 上一代
-            f"{day}.jsonl.2": mk(30, base_t + 4 * 10 ** 6),
-            f"{day}.jsonl.10": mk(5, base_t + 3 * 10 ** 6),    # 字符串顺序会把它排在 .2 前面
+            f"{day}.jsonl": mk(3, base_t + 10 * 10 ** 6),         # 当前文件：最新
+            f"{day}.jsonl.10": mk(5, base_t + 9 * 10 ** 6),       # 最近一次轮转出来的归档
+            f"{day}.jsonl.2": mk(30, base_t + 8 * 10 ** 6),
+            f"{day}.jsonl.1": mk(50, base_t + 7 * 10 ** 6),       # 最早的一代
             "observe-20261101.jsonl": mk(100, base_t),
             "observe-20261101.jsonl.3": mk(100, base_t - 10 ** 6),
             "notes.txt": [{"x": 1}],
@@ -1198,34 +1204,91 @@ def main() -> int:
             "observe-20261203.jsonl.tmp-123": mk(100, base_t),   # 不是日志
         }
         for name, frows in plan.items():
-            (d / name).write_text("\n".join(
-                json.dumps({"win": 1, "t": r.get("t", 1), "d": r}) for r in frows), "utf-8")
+            write(d, name, frows)
         rows, used, remaining = lr.select_rows(d)
-        check("最新文件不足 20 条时并入上一代 .1，够了就停",
-              used == [f"{day}.jsonl", f"{day}.jsonl.1"] and len(rows) == 53,
+        check("最新文件不足 20 条时按新→旧并入（.10 比 .2 新，.1 最早），够了就停",
+              used == [f"{day}.jsonl", f"{day}.jsonl.10", f"{day}.jsonl.2"] and len(rows) == 38,
               f"used={used} rows={len(rows)}")
-        check("未纳入的文件数只数日志（不含 notes/bak/tmp）", remaining == 4, str(remaining))
+        check("未纳入的文件数只数日志（不含 notes/bak/tmp）", remaining == 3, str(remaining))
         check("合并后的样本按时间戳升序",
               all(rows[i]["t"] <= rows[i + 1]["t"] for i in range(len(rows) - 1)))
 
     with tempfile.TemporaryDirectory(prefix="lagfix-v046-sel2-") as td:
         d = Path(td)
         for gen in ("", ".1", ".2", ".10"):
-            (d / f"{day}.jsonl{gen}").write_text("\n".join(
-                json.dumps({"win": 1, "t": base_t, "d": {"frames": 0}}) for _ in range(2)),
-                "utf-8")
+            write(d, f"{day}.jsonl{gen}", mk(2, base_t))
         _, used, remaining = lr.select_rows(d)
-        check("同一天按代际自然顺序：.1 → .2 → .10，不是 .10 排在 .2 前",
-              used == [f"{day}.jsonl", f"{day}.jsonl.1", f"{day}.jsonl.2",
-                       f"{day}.jsonl.10"] and remaining == 0, str(used))
+        check("同一天按代际自然顺序：当前 → .10 → .2 → .1（序号越大越新，不是 .10 排在 .2 前）",
+              used == [f"{day}.jsonl", f"{day}.jsonl.10", f"{day}.jsonl.2",
+                       f"{day}.jsonl.1"] and remaining == 0, str(used))
+
+    # 阈值边界：当前文件正好 20 条时不再并入上一代；19 条时并入。
+    for n, expect in ((19, 2), (20, 1)):
+        with tempfile.TemporaryDirectory(prefix="lagfix-v046-sel3-") as td:
+            d = Path(td)
+            write(d, f"{day}.jsonl", mk(n, base_t + 10 ** 6))
+            write(d, f"{day}.jsonl.1", mk(5, base_t))
+            _, used, _ = lr.select_rows(d)
+            check(f"当前文件 {n} 条时纳入 {expect} 个文件", len(used) == expect, str(used))
+
+    with tempfile.TemporaryDirectory(prefix="lagfix-v046-sel4-") as td:
+        d = Path(td)
+        write(d, "observe-99999999.jsonl", mk(25, base_t + 10 ** 7))   # 不是真实日期
+        write(d, "observe-20261340.jsonl.2", mk(25, base_t + 10 ** 7))
+        write(d, f"{day}.jsonl.0", mk(25, base_t + 10 ** 7))           # 序号从 1 起
+        write(d, "observe-20191231.jsonl", mk(25, base_t + 10 ** 7))   # 年份不在 2020–2100
+        write(d, "observe-21010101.jsonl.3", mk(25, base_t + 10 ** 7))
+        rows, used, remaining = lr.select_rows(d)
+        check("日期不真实、序号为 0、年份越界的文件不当作观测日志",
+              used == [] and rows == [], f"used={used} rows={len(rows)}")
+        write(d, f"{day}.jsonl", mk(25, base_t))
+        rows, used, remaining = lr.select_rows(d)
+        check("有合法文件时只认合法的", used == [f"{day}.jsonl"] and remaining == 0,
+              f"used={used} remaining={remaining}")
 
     out = run_main_in({f"{day}.jsonl": mk(3, base_t + 10 ** 7),
-                       f"{day}.jsonl.1": mk(30, base_t + 5 * 10 ** 6),
-                       f"{day}.jsonl.2": mk(30, base_t + 4 * 10 ** 6)})
-    check("报告首行写明实际纳入的文件",
-          f"数据文件：{day}.jsonl + {day}.jsonl.1（33 条采样）" in out, out.splitlines()[0])
+                       f"{day}.jsonl.2": mk(30, base_t + 9 * 10 ** 6),
+                       f"{day}.jsonl.1": mk(30, base_t + 8 * 10 ** 6)})
+    check("报告首行写明实际纳入的文件（并入较新的 .2，不是最早的 .1）",
+          f"数据文件：{day}.jsonl + {day}.jsonl.2（33 条采样）" in out, out.splitlines()[0])
     check("更早的数据文件只报数量",
           "另有 1 个更早的数据文件未纳入本报告" in out, out)
+
+    print("-- v0.4.6 归档新旧按文件里第一条样本的时间，不靠序号 --")
+    # 轮转序号被复用时（按「下一个空闲序号」命名的构建：清理删掉 .1 之后新的归档
+    # 又叫 .1），序号最大的反而最旧。报告不能靠序号，要看文件内容的时间。
+    reuse = {
+        f"{day}.jsonl.3": mk(50, base_t),                 # 最旧的一代
+        f"{day}.jsonl.2": mk(30, base_t + 50 * 5000),
+        f"{day}.jsonl.1": mk(5, base_t + 80 * 5000),      # 最新的一代（序号被复用）
+        f"{day}.jsonl": mk(18, base_t + 85 * 5000),       # 当前文件
+    }
+    with tempfile.TemporaryDirectory(prefix="lagfix-v046-sel5-") as td:
+        d = Path(td)
+        for name, frows in reuse.items():
+            write(d, name, frows)
+        rows, used, remaining = lr.select_rows(d)
+        check("序号被复用时并入内容最新的 .1，不是序号最大的 .3",
+              used == [f"{day}.jsonl", f"{day}.jsonl.1"] and len(rows) == 23
+              and remaining == 2,
+              f"used={used} rows={len(rows)} remaining={remaining}")
+        gaps = [rows[i + 1]["t"] - rows[i]["t"] for i in range(len(rows) - 1)]
+        check("合并后相邻样本间隔仍是 5 秒（没有把更早的归档接在最新几条后面）",
+              all(g == 5000 for g in gaps), str(gaps[:10]))
+    with tempfile.TemporaryDirectory(prefix="lagfix-v046-sel6-") as td:
+        d = Path(td)
+        for name in (f"{day}.jsonl.3", f"{day}.jsonl.2", f"{day}.jsonl.1"):
+            write(d, name, reuse[name])
+        write(d, f"{day}.jsonl", mk(18, base_t + 85 * 5000))
+        # 文件头读不出时间戳（写坏了）：排在同一天最后，不能挤到真实日志前面。
+        (d / f"{day}.jsonl.9").write_text("not json\n{broken\n", "utf-8")
+        rows, used, remaining = lr.select_rows(d)
+        check("读不出首行时间戳的文件排在同一天最后：够 20 条就停，不会先并入它",
+              used == [f"{day}.jsonl", f"{day}.jsonl.1"] and len(rows) == 23 and remaining == 3,
+              f"used={used} rows={len(rows)} remaining={remaining}")
+    out = run_main_in(reuse)
+    check("报告首行按内容时间纳入最新的一代（.1），不是序号最大的 .3",
+          f"数据文件：{day}.jsonl + {day}.jsonl.1（23 条采样）" in out, out.splitlines()[0])
 
     print("-- v0.4.6 宿主版本 / 遮罩项状态 --")
     on = {"observe": True, "maskOffOnScroll": True}
@@ -1251,6 +1314,9 @@ def main() -> int:
     out = run_with(lr.print_host_mask, [{"host": "4.1.2", "mask": None, "dead": True,
                                          "settings": on}])
     check("自禁用时明示状态不可用", "观测器已自禁用，状态不可用" in out, out)
+    out = run_with(lr.print_host_mask, [{"host": "4.1.2", "mask": "x", "settings": on}])
+    check("mask 不是 0 / 1 / null 时按字段形状异常说明，不说「尚未判断」",
+          "遮罩项字段形状异常" in out and "尚未判断" not in out, out)
 
     print("-- v0.4.6 长帧构成：四类并排、self 对账、旧样本 - --")
     lt = 1730000100000
@@ -1292,6 +1358,23 @@ def main() -> int:
     check("第三方按函数名聚合", "第三方前 3（函数名 / 旧样本为调用点）：hbTick 1 帧 / 200ms" in out, out)
     check("无脚本帧按 renderMs 占比拆分", "无脚本帧：样式 / 布局 1 次 / 脚本之外的任务 1 次" in out, out)
     check("明细里认得出插件时不出「源码地址未生效」", "源码地址未生效" not in out, out)
+    # 上下文是 notify 的帧同样算「插件补发窗口内」；插件脚本哪怕不到 50ms 也优先归「插件自身回调」。
+    out = run_with(lr.print_laf_composition, [laf([
+        frame(lt + 1000, 200, "notify", "fire", 10, 5, [{"src": "", "invoker": "t", "ms": 150}]),
+        frame(lt + 5000, 300, "other", "hbTick", 290, 5,
+              [dict(plug, ms=10), {"src": "", "invoker": "TimerHandler:setInterval", "ms": 200}]),
+    ])])
+    check("notify 上下文归「插件补发窗口内」；插件脚本不足 50ms 时仍优先归「插件自身回调」",
+          "插件补发窗口内 1 次 / 200ms" in out and "插件自身回调 1 次 / 300ms" in out
+          and "插件 10ms / 非插件 200ms" in out and "第三方 0 次" in out, out)
+    # 无脚本帧的拆分线在 renderMs 占帧时长 50%：49% 算脚本之外，50% / 51% 算样式布局。
+    out = run_with(lr.print_laf_composition, [laf([
+        frame(lt + 1000, 200, "other", None, 102, 98, []),
+        frame(lt + 5000, 200, "other", None, 100, 100, []),
+        frame(lt + 9000, 200, "other", None, 98, 102, []),
+    ])])
+    check("无脚本帧按 renderMs 占比 50% 拆分（49% / 50% / 51%）",
+          "无脚本帧：样式 / 布局 2 次 / 脚本之外的任务 1 次" in out, out)
 
     no_src = [frame(lt + 1000, 200, "other", "fire", 190, 10,
                     [{"src": "", "invoker": "fire (VM1:1:2)", "ms": 180}])]
@@ -1367,6 +1450,12 @@ def main() -> int:
         check(f"状态 {patch} →「{expect}」", expect in out and "当时开关" not in out, out)
     out = run_with(lr.print_jump_diag, [{"settings": {"observe": True}}])
     check("旧样本明示未记录", "本版本未记录画面跳动归因" in out, out)
+    out = run_with(lr.print_jump_diag, [
+        {"settings": js, "jump": {"n": 2, "max": 300, "detail": [
+            {"t": lt + 1000, "px": 300, "kind": "other"},
+            {"t": lt + 1000, "px": 300, "kind": "follow"}]}}])
+    check("时间戳相同但内容不同的两条明细各算一次（按整条内容去重）",
+          "共 2 次" in out and "跟随输出推到底部：1 次" in out and "其它：1 次" in out, out)
 
     navs = [{"t": lt + 1000, "moved": 1, "px": 0}, {"t": lt + 2000, "moved": 2, "px": 100},
             {"t": lt + 3000, "moved": 1, "px": None}]
@@ -1398,7 +1487,8 @@ def main() -> int:
     out = run_with(lr.print_nav_diag, [{"settings": {"observe": True}}])
     check("旧样本左栏段明示未记录", "本版本未记录左栏观测" in out, out)
     out = run_with(lr.print_nav_diag, [{"settings": js, "nav": "bad"}])
-    check("nav 形状坏掉时不崩", "Traceback" not in out, out)
+    check("nav 形状坏掉时按字段形状异常说明，不说「可能一直没有开启过」",
+          "Traceback" not in out and "左栏字段形状异常" in out and "没有开启过" not in out, out)
 
     print("-- v0.4.6 自动补页：三类聚合、按 t 去重、下界提示 --")
     lo = [{"t": lt + 1000, "ms": 100, "ok": True, "rowsBefore": 60, "rowsAfter": 120,
@@ -1416,14 +1506,27 @@ def main() -> int:
         {"settings": {"scrollDiagOn": True}, "loadOlderDetail": [], **ctx},
         {"settings": {"scrollDiagOn": True}, "loadOlderDetail": lo, **ctx},   # 重发：去重
     ])
-    check("滚动触发：次数 / 加载行数 / 总耗时 / 中位 / 最长",
-          "滚动触发：2 次  加载 120 行  总耗时 400ms  中位 100ms  最长 300ms" in out, out)
+    check("滚动触发：次数 / 加载行数 / 总耗时 / 中位（偶数条取中间两值的平均）/ 最长",
+          "滚动触发：2 次  加载 120 行  总耗时 400ms  中位 200ms  最长 300ms" in out, out)
     check("异常次数单列", "其中异常 1 次" in out, out)
-    check("并排上下文：DOM 峰值 / 长帧 / 长任务 / 窗口行数 / 会话（只留前 8 位）",
-          "DOM 峰值 5000  长帧 4 次  长任务 6 次  窗口行数 120–180  会话 sess_abc" in out, out)
+    check("并排上下文按样本去重：同一条样本带出多条明细时，长帧 / 长任务只计一次",
+          "DOM 峰值 5000  长帧 2 次  长任务 3 次  窗口行数 120–180  会话 sess_abc" in out, out)
     check("初始与非滚动各一行，触发缺失归非滚动",
           "初始：1 次  加载 60 行" in out and "非滚动：1 次" in out, out)
     check("标明本段为下界", "本段为下界" in out, out)
+    # 10 条滚动明细挂在同一条样本上：次数是 10，长帧 / 长任务仍是那一条样本的周期值。
+    many = [{"t": lt + 1000 + i, "ms": 10, "ok": True, "rowsBefore": i, "rowsAfter": i + 60,
+             "trigger": "scroll"} for i in range(10)]
+    out = run_with(lr.print_loadolder_agg, [
+        {"settings": {"scrollDiagOn": True}, "loadOlderDetail": many, **ctx}])
+    check("多条明细共享一条样本时长帧 / 长任务不按明细条数放大",
+          "滚动触发：10 次" in out and "长帧 2 次  长任务 3 次" in out, out)
+    out = run_with(lr.print_loadolder_agg, [
+        {"settings": {"scrollDiagOn": True}, "loadOlderDetail": [
+            {"t": lt + 1000, "ms": 50, "ok": True, "trigger": "initial"},
+            {"t": lt + 2000, "ok": True, "trigger": "initial"}]}])
+    check("明细缺耗时时按已有值求和并写明有几条缺，不把缺的说成 0",
+          "初始：2 次  加载 0 行  总耗时 50ms（1 条缺耗时）  中位 50ms" in out, out)
     out = run_with(lr.print_loadolder_agg, [{"settings": {"scrollDiagOn": True},
                                              "loadOlderDetail": []}])
     check("没有明细时显示 -", "自动补页汇总为 -" in out, out)
@@ -1452,9 +1555,16 @@ def main() -> int:
           "300ms：1 条样本，平均长帧 6.0 次/样本" in out
           and "120ms：1 条样本，平均长帧 1.0 次/样本" in out, out)
     check("风暴期命中次数、占用时长、DOM 与补页并排",
-          "进入 1 次（单个包装周期内，关→开会清零）" in out
+          "单次开启期间最多进入 1 次（计数在关→开 / 暂停时清零，多次开启不累加）" in out
           and "占用约 5 秒（1 条样本 × 采集间隔）" in out
           and "DOM 中位 4000" in out and "带补页明细的样本 1 条" in out, out)
+    # 窗口按真实生效值分组，不就近归到 250ms 档；样本没有 dt 时占用时长显示 -。
+    out = run_with(lr.print_storm_diag, [
+        {"settings": st, "fix": {"on": True, "applied": True, "eff": 260},
+         "storm": {"on": 1, "active": 1, "hits": 2}}])
+    check("生效窗口 260ms 按 260ms 显示，不四舍五入成 250ms；缺 dt 时占用时长为 -",
+          "260ms：1 条样本" in out and "250ms" not in out
+          and "占用时长 -（样本没有采集间隔）" in out, out)
     out = run_with(lr.print_storm_diag, [
         {"settings": st, "storm": {"on": 1, "active": 0, "hits": 0}, "fix": {}},
         {"settings": {**st, "stormGuardOn": False}, "storm": None},
@@ -1468,7 +1578,32 @@ def main() -> int:
     out = run_with(lr.print_storm_diag, [{"settings": {"observe": True}}])
     check("旧样本明示未记录", "本版本未记录节流窗口" in out, out)
     out = run_with(lr.print_storm_diag, [{"settings": st, "storm": "bad", "fix": None, "laf": 3}])
-    check("字段形状坏掉时不崩", "Traceback" not in out, out)
+    check("字段形状坏掉时按字段形状异常说明，不说「没有开启过」",
+          "Traceback" not in out and "节流窗口字段形状异常" in out and "没有开启过" not in out, out)
+    # 面板里「合并刷新」关掉后实验项那一行会禁用，但设置值还在、风暴期照常识别。
+    # 这时通知本来就即时送达：不能把「进入 N 次 / 占用 X 秒」写成实验起过作用。
+    no_merge = {**st, "throttleOn": False}
+    out = run_with(lr.print_storm_diag, [
+        {"settings": no_merge, "fix": {"on": False, "applied": False}, "dt": 5, "dom": 4000,
+         "storm": {"on": 1, "active": 1, "hits": 3}},
+        {"settings": no_merge, "fix": {"on": False, "applied": False}, "dt": 5,
+         "storm": {"on": 1, "active": 0, "hits": 3}},
+    ])
+    check("「合并刷新」关闭时不报风暴期占用，明说这一项当时不起作用",
+          "风暴期：1 条样本落在风暴期里，但当时「合并刷新」已关闭，这一项不起作用" in out
+          and "占用" not in out and "单次开启期间最多进入 3 次" in out, out)
+    out = run_with(lr.print_storm_diag, [
+        {"settings": st, "storm": {"on": 1, "active": 1, "hits": 3}, "dt": 5},
+        {"settings": no_merge, "storm": {"on": 1, "active": 1, "hits": 3}, "dt": 5},
+    ])
+    check("一部分样本当时「合并刷新」已关闭：占用只算生效的样本，并写明其余几条",
+          "占用约 5 秒（1 条样本 × 采集间隔）" in out
+          and "另有 1 条落在风暴期里的样本当时「合并刷新」已关闭，这一项不起作用" in out, out)
+    # 样本没带 throttleOn（旧样本）：不说它关闭过，照常统计。
+    out = run_with(lr.print_storm_diag, [
+        {"settings": {"stormGuardOn": True}, "storm": {"on": 1, "active": 1, "hits": 1}, "dt": 5}])
+    check("样本没带「合并刷新」开关时不误报为已关闭",
+          "占用约 5 秒（1 条样本 × 采集间隔）" in out and "已关闭，这一项不起作用" not in out, out)
 
     print("-- v0.4.6 输出状态：可见会话 DOM 增长也算在输出 --")
 
@@ -1487,12 +1622,52 @@ def main() -> int:
     out = run_main_in({f"{day}.jsonl": growth_rows})
     check("DOM 比上一条可见样本增长的，计入活跃采样；上一条在后台的不计",
           "活跃采样：2 条（可见窗口），其中 2 条按「可见会话 DOM 比上次增长」计入" in out, out)
+    check("按 DOM 增长计入的样本不再同时算静止，并写明它们没有投影提交",
+          "这 2 条无投影提交，不计入提交率" in out and "静止占比：71%" in out
+          and "静止占比：100%" not in out, out)
+    # 数值也要对：只有一条样本有投影提交（10 帧 / 5 秒）时 P50 就是 2.0；
+    # 把按 DOM 增长计入的两条 0 混进去会变成 1.0。
+    out = run_main_in({f"{day}.jsonl": [
+        {"t": base_t, "frames": 0, "dt": 5, "sessions": sess(100)},
+        {"t": base_t + 5000, "frames": 0, "dt": 5, "sessions": sess(150)},     # 增长 → 计入
+        {"t": base_t + 10000, "frames": 0, "dt": 5, "sessions": sess(150)},    # 没变
+        {"t": base_t + 15000, "frames": 10, "dt": 5, "sessions": sess(150)},   # 有提交
+    ]})
+    check("提交率的数值只按有投影提交的样本算（P50=2.0 次/s，不是被 0 拉低的 1.0）",
+          "P50=2.0 次/s" in out and "P95=2.0 次/s" in out
+          and "这 1 条无投影提交，不计入提交率" in out, out)
     out = run_main_in({f"{day}.jsonl": [
         {"t": base_t, "frames": 0, "dt": 5, "sessions": sess(100)},
         {"t": base_t + 5000, "frames": 0, "dt": 5, "sessions": sess(100)},
     ]})
     check("DOM 没增长时仍然提示没有活跃采样",
           "没有活跃采样" in out and "DOM 比上次增长" not in out, out)
+    # 「上一条」指同窗口的上一条样本：中间隔了一条后台样本时，即使比上一条可见样本大也不算。
+    out = run_main_in({f"{day}.jsonl": [
+        {"t": base_t, "frames": 0, "dt": 5, "sessions": sess(150)},
+        {"t": base_t + 5000, "frames": 0, "dt": 5, "hidden": True, "sessions": sess(900)},
+        {"t": base_t + 10000, "frames": 0, "dt": 5, "sessions": sess(500)},
+    ]})
+    check("上一条是后台样本时不拿上一条可见样本作比较",
+          "没有活跃采样" in out and "DOM 比上次增长" not in out, out)
+    # 分屏：两个可见会话里第二个在增长也算。
+    out = run_main_in({f"{day}.jsonl": [
+        {"t": base_t, "frames": 0, "dt": 5,
+         "sessions": [{"sid": "s1", "visible": True, "dom": 100},
+                      {"sid": "s2", "visible": True, "dom": 200}]},
+        {"t": base_t + 5000, "frames": 0, "dt": 5,
+         "sessions": [{"sid": "s1", "visible": True, "dom": 100},
+                      {"sid": "s2", "visible": True, "dom": 300}]},
+    ]})
+    check("分屏时任一可见会话的 DOM 增长都计入",
+          "活跃采样：1 条（可见窗口），其中 1 条按「可见会话 DOM 比上次增长」计入" in out, out)
+    # 坏样本：frames 缺失 / 为 null / 是字符串，不能让整份报告崩掉。
+    for bad in ({}, {"frames": None}, {"frames": "5"}):
+        out = run_main_in({f"{day}.jsonl": [
+            {**bad, "t": base_t, "dt": 5, "sessions": sess(100)},
+            {**bad, "t": base_t + 5000, "dt": 5, "sessions": sess(150)}]})
+        check(f"frames {bad or '缺失'} 的增长样本不崩", "Traceback" not in out
+              and "活跃采样：1 条" in out, out[-300:] if "Traceback" in out else "")
     check("日志清单写明多代归档",
           "为轮转归档" in lr.LOG_KINDS[0][1], lr.LOG_KINDS[0][1])
 

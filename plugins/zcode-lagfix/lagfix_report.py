@@ -17,6 +17,7 @@ v0.1.2 修订（三轮终审落地）：
 
 from __future__ import annotations
 
+import datetime
 import json
 import math
 import re
@@ -1308,23 +1309,78 @@ def print_switch_page(rows: list[dict]) -> None:
 # ---- v0.4.6：文件选择、宿主/遮罩状态、长帧构成、画面跳动、左栏、自动补页、节流窗口 ----
 
 def _observe_key(name: str):
-    """观测日志的新旧顺序键：越大越新。
+    """观测日志文件名的合法性校验 + 文件名顺序键（越大越新，只作兜底）。
 
-    同一天里当前文件（无序号）最新，然后是 .1、.2 …——序号越大越早（每次轮转
-    改名成下一个空闲序号，旧的归档序号小）。日期按数值比较。
+    同一天里当前文件（无序号）最新。主进程的轮转按「已有最大序号 + 1」命名，
+    所以正常情况下 .1 最早生成、序号越大越新。日期必须是真实日期且年份在
+    2020–2100（与主进程清理时的校验同口径），序号从 1 起；否则不认作日志：
+    一个命名错误的文件不能把真实日志挤出报告。
+
+    真正的新旧由 select_rows 按文件内容的时间排（见 _file_first_t）：更早的
+    构建按「下一个空闲序号」命名，清理删掉 .1 之后新的归档又会占用 .1，
+    这时序号最大的反而最旧。
     """
     m = OBSERVE_FILE_RE.match(str(name or ""))
     if not m:
         return None
-    return (int(m.group(1)), 10 ** 9 if not m.group(2) else -int(m.group(2)))
+    date_s, gen_s = m.group(1), m.group(2)
+    year, month, day = int(date_s[:4]), int(date_s[4:6]), int(date_s[6:8])
+    try:
+        datetime.date(year, month, day)
+    except ValueError:
+        return None
+    if year < 2020 or year > 2100:
+        return None
+    if not gen_s:
+        return (int(date_s), 10 ** 9)
+    gen = int(gen_s)
+    if gen < 1:
+        return None
+    return (int(date_s), gen)
+
+
+def _median(vals: list):
+    """常规中位数：偶数条取中间两值的平均，结果是整数时按整数显示。"""
+    if not vals:
+        return None
+    s = sorted(vals)
+    n = len(s)
+    if n % 2:
+        return s[n // 2]
+    mid = (s[n // 2 - 1] + s[n // 2]) / 2
+    return int(mid) if float(mid).is_integer() else round(mid, 1)
+
+
+def _file_first_t(path: Path):
+    """文件里第一条带时间戳的记录（epoch 毫秒）；开头 64 行都读不到返回 None。
+
+    只读文件头：每个候选文件一次 open，不把整份日志读进来。日志只追加、不回写，
+    第一条就是这份文件里最早的样本，拿它排文件的新旧足够。
+    """
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for _ in range(64):
+                ln = f.readline()
+                if not ln:
+                    break
+                try:
+                    row = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and num(row.get("t")):
+                    return float(row["t"])
+    except OSError:
+        return None
+    return None
 
 
 def select_rows(data_dir: Path):
-    """v0.4.6：按（日期, 代际）自然顺序选最新文件，不够时并入上一代归档。
+    """v0.4.6：按（日期, 文件首条样本时间）取最新文件，不够时并入上一代归档。
 
-    字符串顺序会把 .10 排在 .2 前面，多代归档之后会选错文件。最新文件有效样本
-    少于 REPORT_MIN_ROWS 条时，继续并入上一代，直到够了或没有更早的文件。
-    合并后的样本统一按时间戳排序。返回 (rows, 用到的文件名, 未纳入的文件数)。
+    字符串顺序会把 .10 排在 .2 前面；序号本身也不可靠（被复用的序号会让 .1 比新）。
+    所以同一天里按每个文件第一条样本的时间排新→旧，读不到时间的排在最后。
+    最新文件有效样本少于 REPORT_MIN_ROWS 条时，继续并入上一代，直到够了或没有
+    更早的文件。合并后的样本统一按时间戳排序。返回 (rows, 用到的文件名, 未纳入的文件数)。
     """
     cands = []
     try:
@@ -1335,16 +1391,22 @@ def select_rows(data_dir: Path):
         key = _observe_key(name)
         if key is not None:
             cands.append((key, name))
-    cands.sort(reverse=True)
+    scored = []
+    for key, name in cands:
+        first_t = _file_first_t(data_dir / name)
+        # 读不到首条时间戳的文件排在同一天最后；彼此之间仍按文件名序号。
+        order = (key[0], first_t if first_t is not None else float("-inf"), key[1])
+        scored.append((order, name))
+    scored.sort(reverse=True)
     rows: list[dict] = []
     used: list[str] = []
-    for _, name in cands:
+    for _, name in scored:
         rows.extend(load_lines(data_dir / name))
         used.append(name)
         if len(rows) >= REPORT_MIN_ROWS:
             break
     rows.sort(key=lambda r: r.get("t") if num(r.get("t")) else 0)
-    return rows, used, max(len(cands) - len(used), 0)
+    return rows, used, max(len(scored) - len(used), 0)
 
 
 def _field_state(rows: list[dict], key: str):
@@ -1401,11 +1463,14 @@ def print_host_mask(rows: list[dict]) -> None:
     print(f"  宿主版本：{host_txt}")
 
     if "mask" not in newest:
-        print(f"  遮罩项：{INFO} 本版本未记录遮罩项状态（v0.4.6 前的旧样本）")
+        print(f"  {INFO} 遮罩项：本版本未记录遮罩项状态（v0.4.6 前的旧样本）")
     elif newest.get("mask") == 0:
         print(f"  遮罩项：宿主已移除消息层遮罩，该项自动停用")
     elif newest.get("mask") == 1:
         print(f"  遮罩项：宿主消息层仍有遮罩，滚动期按原逻辑生效")
+    elif newest.get("mask") is not None:
+        # 正常只会是 0 / 1 / null；别的形状说明这一行写坏了，不能说成「尚未判断」。
+        print(f"  遮罩项：{WARN} 遮罩项字段形状异常（应为 0 / 1 / null，日志行可能损坏），状态为 -")
     elif s.get("maskOffOnScroll") is False:
         print(f"  遮罩项：已关闭")
     elif s.get("observe") is False or newest.get("paused"):
@@ -1616,11 +1681,15 @@ def print_nav_diag(rows: list[dict]) -> None:
         print(f"  {INFO} 观测器已自禁用，左栏观测停止")
         return
     saw = False
+    bad = False
     scroll_jumps = 0
     max_px = 0
     for r in rows:
         nav = r.get("nav")
         if not isinstance(nav, dict):
+            # null 是正常值（关闭 / 暂停）；别的形状说明这一行写坏了。
+            if nav is not None:
+                bad = True
             continue
         saw = True
         scroll_jumps += _int0(nav.get("scrollJump"))
@@ -1628,7 +1697,10 @@ def print_nav_diag(rows: list[dict]) -> None:
             max_px = int(nav["maxPx"])
     details = [d for d, _ in _dedup_details(rows, "nav")]
     if not saw and not details:
-        print(f"  {INFO} 本文件内没有左栏观测数据（可能一直没有开启过）")
+        if bad:
+            print(f"  {WARN} 左栏字段形状异常（不是对象，日志行可能损坏），左栏观测为 -")
+        else:
+            print(f"  {INFO} 本文件内没有左栏观测数据（可能一直没有开启过）")
         return
     moved = sum(_int0(d.get("moved")) for d in details)
     both = sum(1 for d in details
@@ -1692,6 +1764,7 @@ def print_loadolder_agg(rows: list[dict]) -> None:
             print(f"    {names[k]}：-")
             continue
         ms = sorted(int(d["ms"]) for d, _ in items if num(d.get("ms")))
+        missing_ms = len(items) - len(ms)
         loaded = 0
         failed = 0
         for d, _ in items:
@@ -1700,10 +1773,19 @@ def print_loadolder_agg(rows: list[dict]) -> None:
                 loaded += max(0, int(ra - rb))
             if d.get("ok") is False:
                 failed += 1
-        dom = [r["dom"] for _, r in items if num(r.get("dom"))]
+        # 并排上下文按样本去重：一条样本带出多条明细时，DOM / 长帧 / 长任务只取一次
+        # （它们是采集周期的值，不是每次补页的值，按明细条数累加会把数字放大）。
+        ctx_rows = []
+        seen_rows = set()
+        for _, r in items:
+            if id(r) in seen_rows:
+                continue
+            seen_rows.add(id(r))
+            ctx_rows.append(r)
+        dom = [r["dom"] for r in ctx_rows if num(r.get("dom"))]
         laf = []
         lt = []
-        for _, r in items:
+        for r in ctx_rows:
             lv = r.get("laf")
             if isinstance(lv, dict) and num(lv.get("count")):
                 laf.append(int(lv["count"]))
@@ -1714,13 +1796,14 @@ def print_loadolder_agg(rows: list[dict]) -> None:
                     str(rows_after[0]) if len(rows_after) == 1 else
                     f"{rows_after[0]}–{rows_after[-1]}")
         sids = []
-        for _, r in items:
+        for r in ctx_rows:
             sid = str(r.get("sid") or "")[:8]
             if sid and sid not in sids:
                 sids.append(sid)
         sid_txt = " / ".join(sids[:3]) + (" 等" if len(sids) > 3 else "") if sids else "-"
+        total_txt = f"总耗时 {sum(ms)}ms" + (f"（{missing_ms} 条缺耗时）" if missing_ms else "")
         line = (f"    {names[k]}：{len(items)} 次  加载 {loaded} 行  "
-                f"总耗时 {sum(ms)}ms  中位 {fmt(pct(ms, 0.5), 'ms')}  最长 {fmt(ms[-1] if ms else None, 'ms')}")
+                f"{total_txt}  中位 {fmt(_median(ms), 'ms')}  最长 {fmt(ms[-1] if ms else None, 'ms')}")
         if failed:
             line += f"  其中异常 {failed} 次"
         line += (f"｜DOM 峰值 {fmt(max(dom) if dom else None)}"
@@ -1737,21 +1820,25 @@ def print_storm_diag(rows: list[dict]) -> None:
         print(f"  {INFO} 本版本未记录节流窗口（v0.4.6 前的旧样本）")
         return
     saw = any(isinstance(r.get("storm"), dict) for r in rows)
+    bad = any(r.get("storm") is not None and not isinstance(r.get("storm"), dict) for r in rows)
     if not saw:
-        print(f"  {INFO} 节流窗口：「连续卡顿时放慢刷新」是实验项，默认关闭，"
-              f"本文件内没有开启过，分段统计为 -")
+        if bad:
+            print(f"  {WARN} 节流窗口字段形状异常（不是对象，日志行可能损坏），分段统计为 -")
+        else:
+            print(f"  {INFO} 节流窗口：「连续卡顿时放慢刷新」是实验项，默认关闭，"
+                  f"本文件内没有开启过，分段统计为 -")
         return
-    tiers = (120, 200, 250, 300, 400)
+    # 窗口按真实生效值（fix.eff）分组：它可能是面板里的任意一档，就近归档会标错窗口。
     buckets: dict = {}
-    active_rows = []
+    active_rows = []      # 风暴期里、且「合并刷新」当时生效（实验真的放慢了刷新）的样本
+    no_merge_rows = 0     # 风暴期里、但「合并刷新」当时已关闭的样本：实验不起作用
     hits = 0
     on_now = 0
     for r in rows:
         fix = r.get("fix")
         if isinstance(fix, dict) and fix.get("on") and fix.get("applied") and num(fix.get("eff")):
             eff = int(fix["eff"])
-            tier = min(tiers, key=lambda x: (abs(x - eff), x))
-            slot = buckets.setdefault(tier, [0, []])
+            slot = buckets.setdefault(eff, [0, []])
             slot[0] += 1
             lv = r.get("laf")
             if isinstance(lv, dict) and num(lv.get("count")):
@@ -1761,27 +1848,40 @@ def print_storm_diag(rows: list[dict]) -> None:
             if num(st.get("hits")) and int(st["hits"]) > hits:
                 hits = int(st["hits"])
             if st.get("active") == 1:
-                active_rows.append(r)
+                # 面板里「合并刷新」关掉后实验项那一行会禁用，但设置值还在、风暴期照常
+                # 识别。这时通知本来就即时送达，占用数字会让人以为实验起过作用。
+                if _settings_of(r).get("throttleOn") is False:
+                    no_merge_rows += 1
+                else:
+                    active_rows.append(r)
             on_now = 1 if st.get("on") == 1 else 0
     label = "开启" if s.get("stormGuardOn") is True else "已关闭"
     print(f"  节流窗口（实验「连续卡顿时放慢刷新」本文件内开启过，当前{label}）：")
-    for tier in sorted(buckets):
-        n, laf = buckets[tier]
+    for eff in sorted(buckets):
+        n, laf = buckets[eff]
         avg = round(sum(laf) / len(laf), 1) if laf else None
         extra = f"，平均长帧 {fmt(avg)} 次/样本" if laf else ""
-        print(f"    {tier}ms：{n} 条样本{extra}")
+        print(f"    {eff}ms：{n} 条样本{extra}")
     if active_rows:
-        secs = sum(r["dt"] for r in active_rows if num(r.get("dt")))
+        active_dts = [r["dt"] for r in active_rows if num(r.get("dt")) and r["dt"] > 0]
         dom = [r["dom"] for r in active_rows if num(r.get("dom"))]
         lo = sum(1 for r in active_rows
                  if isinstance(r.get("loadOlderDetail"), list) and r["loadOlderDetail"])
-        print(f"    风暴期：进入 {hits} 次（单个包装周期内，关→开会清零）；"
-              f"占用约 {secs:.0f} 秒（{len(active_rows)} 条样本 × 采集间隔）"
+        # hits 取各样本里的最大值：计数在关→开 / 暂停时清零，多次开启不会累加。
+        secs_txt = (f"占用约 {sum(active_dts):.0f} 秒（{len(active_rows)} 条样本 × 采集间隔）"
+                    if active_dts else "占用时长 -（样本没有采集间隔）")
+        print(f"    风暴期：单次开启期间最多进入 {hits} 次（计数在关→开 / 暂停时清零，多次开启不累加）；"
+              f"{secs_txt}"
               f"｜DOM 中位 {fmt(pct(dom, 0.5) if dom else None)}"
-              f"  带补页明细的样本 {lo} 条")
+              f"  带补页明细的样本 {lo} 条"
+              + (f"；另有 {no_merge_rows} 条落在风暴期里的样本当时「合并刷新」已关闭，"
+                 f"这一项不起作用" if no_merge_rows else ""))
+    elif no_merge_rows:
+        print(f"    风暴期：{no_merge_rows} 条样本落在风暴期里，但当时「合并刷新」已关闭，这一项不起作用"
+              + (f"（风暴期本身照常识别，单次开启期间最多进入 {hits} 次）" if hits else ""))
     else:
         print(f"    风暴期：本文件内没有落在风暴期里的样本"
-              + (f"（记录到进入 {hits} 次）" if hits else ""))
+              + (f"（记录到单次开启期间最多进入 {hits} 次）" if hits else ""))
     if not buckets:
         print(f"    {INFO} 本文件内没有节流已生效的样本，窗口档位为 -")
     if s.get("stormGuardOn") is not True:
@@ -1798,29 +1898,32 @@ def _dom_growth_indices(rows: list[dict]) -> set:
     """
     out = set()
     prev_any: dict = {}      # win → 同窗口上一条样本的下标（不论可见与否）
-    prev_vis: dict = {}      # 可见样本下标 → {sid: dom}
+    prev_vis: dict = {}      # 可见样本下标 → {sid: dom}（分屏时几个可见会话各记一份）
     for i, r in enumerate(rows):
         win = r.get("win")
         j = prev_any.get(win)
         prev_any[win] = i
         if r.get("hidden") or r.get("miss") or r.get("paused") or r.get("dead"):
             continue
-        cur = None
+        cur = {}
         sess = r.get("sessions")
         if isinstance(sess, list):
             for x in sess:
                 if isinstance(x, dict) and x.get("visible") and x.get("sid"):
-                    cur = x
-                    break
-        if cur is None:
+                    cur[str(x.get("sid"))] = x.get("dom")
+        if not cur:
             continue
-        sid = str(cur.get("sid"))
-        dom = cur.get("dom")
-        if (num(dom) and j is not None and j in prev_vis
-                and num(prev_vis[j].get(sid)) and dom > prev_vis[j][sid]):
+        # 分屏时任一可见会话在增长都算；换会话后没有可比的上一条，不计。
+        grew = False
+        for sid, dom in cur.items():
+            if (num(dom) and j is not None and j in prev_vis
+                    and num(prev_vis[j].get(sid)) and dom > prev_vis[j][sid]):
+                grew = True
+        if grew:
             out.add(i)
-        if num(dom):
-            prev_vis[i] = {sid: dom}
+        snap = {sid: dom for sid, dom in cur.items() if num(dom)}
+        if snap:
+            prev_vis[i] = snap
     return out
 
 
@@ -1866,16 +1969,24 @@ def main() -> int:
                   and not r.get("hidden") and not r.get("miss"))]
     all_active = [r for r in rows if num(r.get("frames")) and r["frames"] > 0]
     frame_active = [r for r in active if num(r.get("frames")) and r["frames"] > 0]
-    idle = [r for r in rows if not (num(r.get("frames")) and r["frames"] > 0)]
+    # 静止 = 既没有投影提交、也不是按 DOM 增长计入的样本；同一条样本不能既活跃又静止。
+    idle = [r for i, r in enumerate(rows)
+            if i not in growth and not (num(r.get("frames")) and r["frames"] > 0)]
+    growth_only = len(active) - len(frame_active)     # 只有 DOM 增长、没有投影提交的样本
 
-    # 帧率：优先用真实 dt；老数据没有 dt 才退回 5s 假设（并明示）
+    # 帧率：优先用真实 dt；老数据没有 dt 才退回 5s 假设（并明示）。
+    # frames 缺失或不是数字时按 0：一条坏样本不能让整份报告崩掉。
     def rate(r):
+        frames = r.get("frames")
+        if not num(frames):
+            return 0.0
         dt = r.get("dt")
         if num(dt) and dt > 0:
-            return r["frames"] / dt
-        return r["frames"] / 5.0
+            return frames / dt
+        return frames / 5.0
 
-    rates = [rate(r) for r in active]
+    # 提交率只统计有投影提交的样本：按 DOM 增长计入的样本本来就没有提交，混进来会把 P50 拉成 0。
+    rates = [rate(r) for r in frame_active]
     dts = [r["dt"] for r in active if num(r.get("dt")) and r["dt"] > 0]
     commit_p95 = [r["commitP95"] for r in active if num(r.get("commitP95"))]
     frame_p95 = [r["frameP95"] for r in active if num(r.get("frameP95"))]
@@ -1899,6 +2010,7 @@ def main() -> int:
     print_host_mask(rows)
     print(f"  活跃采样：{len(active)} 条（可见窗口）"
           + (f"，其中 {len(growth)} 条按「可见会话 DOM 比上次增长」计入" if growth else "")
+          + (f"（这 {growth_only} 条无投影提交，不计入提交率）" if growth_only else "")
           + (f"，另有 {len(all_active) - len(frame_active)} 条后台窗口样本已排除"
              if len(all_active) > len(frame_active) else ""))
     if active:

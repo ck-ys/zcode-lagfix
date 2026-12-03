@@ -47,6 +47,8 @@
   // v0.4.6：宿主版本，由 start() 读出后写进注入前置片段；读不到为 null。
   var HOST_VERSION = null;
   var rotateFullWarned = Object.create(null);
+  // v0.4.6：观测样本的落盘链（见 appendSample）。多窗口时轮转必须一个做完再轮到下一个。
+  var appendChain = Promise.resolve();
   // v0.3.8：预算删除只碰 10 分钟前的归档，避免和正在写入/刚轮转的文件抢。
   var LOG_MIN_DELETE_AGE_MS = 10 * 60 * 1000;
 
@@ -209,36 +211,57 @@
     }
     var file = logFilePath(now);
     var line = JSON.stringify({ win: winId, t: now, d: parsed }) + "\n";
-    fs.promises.stat(file).then(function (st) {
-      if (st.size > LOG_ROTATE_BYTES) {
-        // v0.4.6：改名为下一个还不存在的序号（.1、.2…），不覆盖任何已有归档。
-        // 序号排到 .999 仍被占用时不再轮转，继续写当前文件，只写一条运行日志。
-        var dest = nextArchivePath(file);
-        if (!dest) {
-          if (!rotateFullWarned[file]) {
-            rotateFullWarned[file] = true;
-            log("日志归档序号已排满，不再轮转（继续写当前文件）：" + path.basename(file));
+    // v0.4.6：落盘串成一条链。多个窗口同一轮各追加一条时，「查大小 → 选号 → 改名 → 追加」
+    // 同一时刻只有一个在做：后到的窗口看到的是轮转后的新文件，不会和先到的窗口选到
+    // 同一个序号，更不会把刚生成的归档改名覆盖掉。链尾始终已结算，一次失败不影响后续追加。
+    appendChain = appendChain.then(function () {
+      return fs.promises.stat(file).then(function (st) {
+        if (st.size > LOG_ROTATE_BYTES) {
+          // v0.4.6：改名为下一个序号（已有最大序号 + 1，只增不复用），不覆盖任何已有归档。
+          // 序号排到 .999 仍被占用（或读不到运行目录）时不再轮转，继续写当前文件，只写一条运行日志。
+          var dest = nextArchivePath(file);
+          if (!dest) {
+            if (!rotateFullWarned[file]) {
+              rotateFullWarned[file] = true;
+              log("日志归档序号已排满或读不到运行目录，不再轮转（继续写当前文件）：" + path.basename(file));
+            }
+            return null;
           }
-          return null;
+          return fs.promises.rename(file, dest).catch(function (e) {
+            log("日志轮转失败（继续写当前文件）：", e && e.message);
+          });
         }
-        return fs.promises.rename(file, dest).catch(function (e) {
-          log("日志轮转失败（继续写当前文件）：", e && e.message);
-        });
-      }
-    }).catch(function () { /* 文件不存在，直接写 */ }).then(function () {
-      return fs.promises.appendFile(file, line, "utf8");
+      }).catch(function () { /* 文件不存在，直接写 */ }).then(function () {
+        return fs.promises.appendFile(file, line, "utf8");
+      });
     }).catch(function (e) {
       log("日志落盘失败：", e && e.message);
     });
     return parsed;
   }
 
-  // v0.4.6：轮转目标 = 文件名 + 下一个还不存在的序号。用 lstat 判断存在：
-  // 符号链接（含悬空链接）、目录都算「已占用」；只有明确的 ENOENT 才算空闲，
-  // 其它错误（权限等）一律按占用处理——宁可轮转不了，也不去覆盖。
-  // 排满返回 null。只有本进程写这些文件，判断与改名之间没有并发写入方。
+  // v0.4.6：轮转目标 = 文件名 +「已有最大序号 + 1」，只增不复用。
+  // 复用被清理删掉的小序号会让序号不再代表新旧（新的 .1 可能比 .3 新），报告按序号
+  // 读日志时会接错代。序号从目录里的同前缀文件名取，只认纯数字后缀；候选用 lstat 再
+  // 确认一次：符号链接（含悬空链接）、目录都算「已占用」；只有明确的 ENOENT 才算空闲，
+  // 其它错误（权限等）一律按占用处理并顺延下一个——宁可轮转不了，也不去覆盖。
+  // 排满（已有 .999）或读不到目录时返回 null。只有本进程写这些文件；样本落盘串在
+  // 同一条链上（appendChain），判断与改名之间没有本进程的第二个写入方。
   function nextArchivePath(file) {
-    for (var i = 1; i <= ROTATE_MAX_GEN; i++) {
+    var prefix = path.basename(file) + ".";
+    var max = 0;
+    try {
+      fs.readdirSync(path.dirname(file)).forEach(function (name) {
+        if (name.indexOf(prefix) !== 0) return;
+        var tail = name.slice(prefix.length);
+        if (!/^\d+$/.test(tail)) return;
+        var g = +tail;
+        if (g >= 1 && g <= ROTATE_MAX_GEN && g > max) max = g;
+      });
+    } catch (e) {
+      return null;   // 读不到目录就不知道用到哪个序号：不轮转，继续写当前文件
+    }
+    for (var i = max + 1; i <= ROTATE_MAX_GEN; i++) {
       var cand = file + "." + i;
       var taken = true;
       try { fs.lstatSync(cand); } catch (e) { taken = !(e && e.code === "ENOENT"); }
