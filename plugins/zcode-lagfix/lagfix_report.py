@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -33,12 +34,21 @@ BAD = "[x]"
 INFO = "[i]"
 
 # v0.4.5：回前台归因的排除窗口。实机 12:16:02 的宿主尖峰出现在回前台后
-# 2375ms，2 秒窗口会把它漏进「稳定浏览器」；默认采集间隔 5 秒，取 3 秒
+# 2375ms，2 秒窗口会漏进「稳定浏览器」；默认采集间隔 5 秒，取 3 秒
 # 既能覆盖这条样本，也不会把长时间驻留误算成刚回前台。
 REFOCUS_CLASSIFY_MS = 3000
 
+# v0.4.6：长帧明细里的「有脚本」门槛（与 LoAF 脚本条目的披露阈值同量级）。
+LAF_SCRIPT_MIN_MS = 50
+# v0.4.6：自身回调与长帧按时间范围对齐时的容差（两边的时间戳都是回调结束时取的）。
+SELF_MATCH_TOLERANCE_MS = 5
+# v0.4.6：最新文件有效样本不足这个数时，继续并入上一代归档。
+REPORT_MIN_ROWS = 20
+# v0.4.6：观测日志与多代归档的文件名（observe-YYYYMMDD.jsonl / .1 / .2 …）。
+OBSERVE_FILE_RE = re.compile(r"^observe-(\d{8})\.jsonl(?:\.(\d+))?$")
+
 LOG_KINDS = [
-    ("observe-*.jsonl*", "观测样本（每条一个采集周期，间隔可在面板调；.1 为轮转归档）"),
+    ("observe-*.jsonl*", "观测样本（每条一个采集周期，间隔可在面板调；.1、.2… 为轮转归档）"),
     ("main.log", "主进程加载器（注入、采集泵、自禁用原因）"),
     ("inject.log", "每窗口注入结果（ok=false 带原因）"),
     ("monitor.log", "值守进程（何时等到 / 为何收不了尾）"),
@@ -1295,6 +1305,525 @@ def print_switch_page(rows: list[dict]) -> None:
     print(line)
 
 
+# ---- v0.4.6：文件选择、宿主/遮罩状态、长帧构成、画面跳动、左栏、自动补页、节流窗口 ----
+
+def _observe_key(name: str):
+    """观测日志的新旧顺序键：越大越新。
+
+    同一天里当前文件（无序号）最新，然后是 .1、.2 …——序号越大越早（每次轮转
+    改名成下一个空闲序号，旧的归档序号小）。日期按数值比较。
+    """
+    m = OBSERVE_FILE_RE.match(str(name or ""))
+    if not m:
+        return None
+    return (int(m.group(1)), 10 ** 9 if not m.group(2) else -int(m.group(2)))
+
+
+def select_rows(data_dir: Path):
+    """v0.4.6：按（日期, 代际）自然顺序选最新文件，不够时并入上一代归档。
+
+    字符串顺序会把 .10 排在 .2 前面，多代归档之后会选错文件。最新文件有效样本
+    少于 REPORT_MIN_ROWS 条时，继续并入上一代，直到够了或没有更早的文件。
+    合并后的样本统一按时间戳排序。返回 (rows, 用到的文件名, 未纳入的文件数)。
+    """
+    cands = []
+    try:
+        names = [p.name for p in data_dir.glob("observe-*.jsonl*")]
+    except OSError:
+        names = []
+    for name in names:
+        key = _observe_key(name)
+        if key is not None:
+            cands.append((key, name))
+    cands.sort(reverse=True)
+    rows: list[dict] = []
+    used: list[str] = []
+    for _, name in cands:
+        rows.extend(load_lines(data_dir / name))
+        used.append(name)
+        if len(rows) >= REPORT_MIN_ROWS:
+            break
+    rows.sort(key=lambda r: r.get("t") if num(r.get("t")) else 0)
+    return rows, used, max(len(cands) - len(used), 0)
+
+
+def _field_state(rows: list[dict], key: str):
+    """某个开关在**最新样本**里的状态：absent / off / paused / dead / on。"""
+    newest = rows[-1] if rows else {}
+    s = _settings_of(newest)
+    if key not in s:
+        return "absent", s
+    if s.get(key) is False:
+        return "off", s
+    if s.get("observe") is False or newest.get("paused"):
+        return "paused", s
+    if newest.get("dead"):
+        return "dead", s
+    return "on", s
+
+
+def _dedup_details(rows: list[dict], field: str) -> list:
+    """收集整个文件里某个明细环的全部条目并去重；返回 [(条目, 首次出现时的样本)]。
+
+    明细环的内容会随后续样本重发，不去重会把次数算成两三倍。去重键用整条内容：
+    同一帧被重发时字段完全相同；不同帧的时间戳不会相同。
+    """
+    seen = set()
+    out = []
+    for r in rows:
+        holder = r.get(field)
+        if not isinstance(holder, dict):
+            continue
+        items = holder.get("detail")
+        if not isinstance(items, list):
+            continue
+        for d in items:
+            if not isinstance(d, dict):
+                continue
+            key = json.dumps(d, sort_keys=True, default=str, ensure_ascii=False)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((d, r))
+    return out
+
+
+def print_host_mask(rows: list[dict]) -> None:
+    """v0.4.6：宿主版本与遮罩项状态，都只看最新样本。"""
+    newest = rows[-1] if rows else {}
+    s = _settings_of(newest)
+    if "host" in newest:
+        h = newest.get("host")
+        host_txt = (str(h) if isinstance(h, str) and h
+                    else "-（主进程未读到应用版本）")
+    else:
+        host_txt = "-（旧样本未记录）"
+    print(f"  宿主版本：{host_txt}")
+
+    if "mask" not in newest:
+        print(f"  遮罩项：{INFO} 本版本未记录遮罩项状态（v0.4.6 前的旧样本）")
+    elif newest.get("mask") == 0:
+        print(f"  遮罩项：宿主已移除消息层遮罩，该项自动停用")
+    elif newest.get("mask") == 1:
+        print(f"  遮罩项：宿主消息层仍有遮罩，滚动期按原逻辑生效")
+    elif s.get("maskOffOnScroll") is False:
+        print(f"  遮罩项：已关闭")
+    elif s.get("observe") is False or newest.get("paused"):
+        print(f"  遮罩项：{INFO} 观测已暂停，状态不可用")
+    elif newest.get("dead"):
+        print(f"  遮罩项：{INFO} 观测器已自禁用，状态不可用")
+    else:
+        print(f"  遮罩项：尚未判断（本文件内没有时间线滚动）")
+
+
+def _is_plugin_script(s: dict) -> bool:
+    return (str(s.get("src") or "") == "lagfix-observe.js"
+            or "lagfix-observe.js" in str(s.get("invoker") or ""))
+
+
+def print_laf_composition(rows: list[dict]) -> None:
+    """v0.4.6：≥100ms 长帧的四类构成（只读）。
+
+    - 插件补发窗口内：上下文是 flush / notify（v0.3.5 起的现有口径）。
+    - 插件自身回调：脚本来源或调用点含 lagfix-observe.js。再用 self 环按时间范围
+      对账：两边的时间戳都在回调/帧结束时取，所以落在 [帧结束-帧时长, 帧结束]
+      里的 self 回调算这一帧里的；帧时长减去它，差值是「回调之后同一任务里的其它工作」。
+    - 第三方：有 ≥50ms 的脚本且不含插件。按函数名（旧样本按调用点）聚合前 3。
+    - 无脚本帧：没有 ≥50ms 的脚本。renderMs 占帧时长 ≥50% 标样式 / 布局。
+    旧样本没有 fn / preMs / renderMs / self 时对应位置给提示，不回退成 0。
+    """
+    print("  长帧构成（≥100ms，本文件内去重）：")
+    frames = _dedup_details(rows, "laf")
+    if not frames:
+        print(f"    {INFO} 本文件内没有 ≥100ms 的长帧明细，构成为 -")
+        return
+
+    cats = {"flush": [0, 0], "self": [0, 0], "third": [0, 0], "noscript": [0, 0]}
+    self_frames = []        # (帧, 插件脚本耗时, 同帧非插件脚本耗时)
+    third_agg: dict = {}    # 函数名 → [次数, 脚本耗时]
+    style_n = other_n = unsplit_n = 0
+    saw_fn = False
+    saw_plugin_src = False
+    for d, _ in frames:
+        ms = int(d["ms"]) if num(d.get("ms")) else 0
+        if "fn" in d:
+            saw_fn = True
+        raw = d.get("scripts")
+        scripts = [s for s in (raw if isinstance(raw, list) else []) if isinstance(s, dict)]
+        big = [s for s in scripts if num(s.get("ms")) and s["ms"] >= LAF_SCRIPT_MIN_MS]
+        plugin = [s for s in scripts if _is_plugin_script(s)]
+        if plugin:
+            saw_plugin_src = True
+        if d.get("src") in ("flush", "notify"):
+            cat = "flush"
+        elif plugin:
+            cat = "self"
+            self_frames.append((d,
+                                sum(int(s["ms"]) for s in plugin if num(s.get("ms"))),
+                                sum(int(s["ms"]) for s in scripts
+                                    if not _is_plugin_script(s) and num(s.get("ms")))))
+        elif big:
+            cat = "third"
+            top = max(big, key=lambda s: s["ms"])
+            label = str(d.get("fn") or "") or _laf_script_label(top)
+            slot = third_agg.setdefault(label, [0, 0])
+            slot[0] += 1
+            slot[1] += int(top["ms"])
+        else:
+            cat = "noscript"
+            if not num(d.get("renderMs")):
+                unsplit_n += 1
+            elif ms > 0 and d["renderMs"] / ms >= 0.5:
+                style_n += 1
+            else:
+                other_n += 1
+        cats[cat][0] += 1
+        cats[cat][1] += ms
+
+    total_ms = sum(v[1] for v in cats.values())
+
+    def line(label: str, key: str) -> str:
+        n, ms = cats[key]
+        share = f"{ms * 100 // total_ms}%" if total_ms else "-"
+        return f"{label} {n} 次 / {ms}ms（{share}）"
+
+    print("    " + "；".join([
+        line("插件补发窗口内", "flush"), line("插件自身回调", "self"),
+        line("第三方", "third"), line("无脚本帧", "noscript")]))
+
+    saw_self = any(isinstance(r.get("self"), dict) for r in rows)
+    if self_frames:
+        self_entries = _dedup_details(rows, "self")
+        hit_n = hit_ms = other_work = miss_n = 0
+        by_fn: dict = {}
+        plugin_ms = sum(p for _, p, _ in self_frames)
+        other_ms = sum(o for _, _, o in self_frames)
+        for d, _, _ in self_frames:
+            t = d.get("t")
+            ms = int(d["ms"]) if num(d.get("ms")) else 0
+            hits = []
+            if num(t):
+                lo = t - ms - SELF_MATCH_TOLERANCE_MS
+                hi = t + SELF_MATCH_TOLERANCE_MS
+                hits = [s for s, _ in self_entries
+                        if num(s.get("t")) and lo <= s["t"] <= hi]
+            if not hits:
+                miss_n += 1
+                continue
+            got = sum(int(s["ms"]) for s in hits if num(s.get("ms")))
+            hit_n += len(hits)
+            hit_ms += got
+            other_work += max(0, ms - got)
+            for s in hits:
+                name = str(s.get("fn") or "anonymous")
+                slot = by_fn.setdefault(name, [0, 0])
+                slot[0] += 1
+                slot[1] += int(s["ms"]) if num(s.get("ms")) else 0
+        print(f"    插件自身回调 {len(self_frames)} 帧：同帧脚本里插件 {plugin_ms}ms / "
+              f"非插件 {other_ms}ms")
+        if saw_self:
+            tops = sorted(by_fn.items(), key=lambda kv: kv[1][1], reverse=True)[:3]
+            top_txt = ("；回调名前 3：" + " / ".join(f"{k} {n} 次 / {ms_}ms"
+                                                   for k, (n, ms_) in tops)) if tops else ""
+            print(f"      与 self 环按时间范围对账：匹配到 {hit_n} 次回调共 {hit_ms}ms；"
+                  f"帧时长减去它后的差值 {other_work}ms = 回调之后同一任务里的其它工作"
+                  + (f"；另有 {miss_n} 帧没匹配到 self 记录" if miss_n else "")
+                  + top_txt)
+        else:
+            print(f"      {INFO} self：-（旧样本未记录插件自身回调，无法对账）")
+    elif saw_self:
+        print(f"    {INFO} 插件自身回调：0 帧（长帧明细里没有来源为 lagfix-observe.js 的脚本）")
+
+    if third_agg:
+        tops = sorted(third_agg.items(), key=lambda kv: kv[1][1], reverse=True)[:3]
+        print("    第三方前 3（函数名 / 旧样本为调用点）："
+              + " / ".join(f"{k} {n} 帧 / {ms_}ms" for k, (n, ms_) in tops))
+    else:
+        print(f"    第三方前 3：-")
+    split = f"样式 / 布局 {style_n} 次 / 脚本之外的任务 {other_n} 次"
+    if unsplit_n:
+        split += f" / 未拆分 {unsplit_n} 次（旧样本没有前后两段）"
+    print(f"    无脚本帧：{split}")
+    if not saw_fn:
+        print(f"    {INFO} 旧样本：长帧明细没有函数名与前后两段，以上按来源上下文与脚本条目归类")
+
+    saw_self_count = any(isinstance(r.get("self"), dict)
+                         and num(r["self"].get("count")) and r["self"]["count"] > 0
+                         for r in rows)
+    if saw_self_count and not saw_plugin_src:
+        print(f"    {WARN} 整份日志的长帧明细里都没有出现 lagfix-observe.js，"
+              f"而插件自身回调确有 ≥16ms 的记录：源码地址未生效，"
+              f"插件自身回调无法在长帧里单独区分，看函数名。")
+
+
+JUMP_KINDS = (("follow", "跟随输出推到底部"), ("loadOlder", "紧跟补页"),
+              ("bottom", "回到底部 / 跳到某一轮"), ("other", "其它"))
+
+
+def print_jump_diag(rows: list[dict]) -> None:
+    """v0.4.6 画面跳动归因（只读）：按类别给次数与最大位移，并排当时的开关状态。"""
+    state, s = _field_state(rows, "jumpDiagOn")
+    if state == "absent":
+        print(f"  {INFO} 本版本未记录画面跳动归因（v0.4.6 前的旧样本）")
+        return
+    if state == "off":
+        print(f"  {INFO} 画面跳动归因已关闭")
+        return
+    if state == "paused":
+        print(f"  {INFO} 画面跳动归因已暂停（开关仍开，恢复观测后继续记录）")
+        return
+    if state == "dead":
+        print(f"  {INFO} 观测器已自禁用，画面跳动归因停止")
+        return
+
+    def on_off(key: str, label: str) -> str:
+        v = s.get(key)
+        return f"{label}{'开' if v is True else '关' if v is False else '未知'}"
+
+    switches = " / ".join([on_off("throttleOn", "合并刷新"), on_off("loadOlderPaceOn", "翻页降频"),
+                           on_off("switchBackfillPageOn", "切换回填页"),
+                           on_off("scrollDiagOn", "滚动诊断")])
+    print(f"  画面跳动（相邻两次滚动位移 ≥120px，且前 200ms 没有输入）：当时开关 {switches}")
+    if s.get("scrollDiagOn") is False:
+        print(f"    {INFO} 滚动诊断已关闭：「紧跟补页」一类无法识别，补页后的跳动会归入「其它」")
+    details = _dedup_details(rows, "jump")
+    if not details:
+        print(f"    {INFO} 本文件内没有记录到画面跳动")
+        return
+    print(f"    共 {len(details)} 次（明细环只留最近 10 条，密集时会丢记录，次数为下界）")
+    for kind, label in JUMP_KINDS:
+        items = [d for d, _ in details if d.get("kind") == kind]
+        if not items:
+            print(f"      {label}：-")
+            continue
+        mx = max((d["px"] for d in items if num(d.get("px"))), default=None)
+        print(f"      {label}：{len(items)} 次，最大位移 {fmt(mx, 'px')}")
+
+
+def print_nav_diag(rows: list[dict]) -> None:
+    """v0.4.6 左栏只读观测：顺序变化、错位条数、滚动跳变，以及两者同时发生的次数。"""
+    state, _ = _field_state(rows, "jumpDiagOn")
+    if state == "absent":
+        print(f"  {INFO} 本版本未记录左栏观测（v0.4.6 前的旧样本）")
+        return
+    if state == "off":
+        print(f"  {INFO} 左栏观测已关闭（随「画面跳动归因」开关）")
+        return
+    if state == "paused":
+        print(f"  {INFO} 左栏观测已暂停（开关仍开，恢复观测后继续记录）")
+        return
+    if state == "dead":
+        print(f"  {INFO} 观测器已自禁用，左栏观测停止")
+        return
+    saw = False
+    scroll_jumps = 0
+    max_px = 0
+    for r in rows:
+        nav = r.get("nav")
+        if not isinstance(nav, dict):
+            continue
+        saw = True
+        scroll_jumps += _int0(nav.get("scrollJump"))
+        if num(nav.get("maxPx")) and nav["maxPx"] > max_px:
+            max_px = int(nav["maxPx"])
+    details = [d for d, _ in _dedup_details(rows, "nav")]
+    if not saw and not details:
+        print(f"  {INFO} 本文件内没有左栏观测数据（可能一直没有开启过）")
+        return
+    moved = sum(_int0(d.get("moved")) for d in details)
+    both = sum(1 for d in details
+               if num(d.get("px")) and d["px"] >= 32)
+    print(f"  左栏：顺序变化 {len(details)} 次 / 错位 {moved} 条"
+          f"（明细环只留最近 10 条，密集时会丢记录，次数为下界）；"
+          f"滚动位置跳变 {scroll_jumps} 次，最大 {fmt(max_px if max_px else None, 'px')}")
+    if details and not both:
+        print(f"    {INFO} 顺序变化时左栏滚动位置没有大幅变化：更像列表在重新排序，"
+              f"而不是滚动造成的")
+    elif both:
+        print(f"    {INFO} 有 {both} 次顺序变化同时伴随左栏滚动位置大幅变化："
+              f"虚拟列表测高或滚动锚定也可能让条目换位，单看采集间隔分不出来")
+    if scroll_jumps and not details:
+        print(f"    {INFO} 只有滚动位置变化：可能是你自己滚动，也可能是滚动跳变，"
+              f"单看采集间隔分不出来")
+
+
+def print_loadolder_agg(rows: list[dict]) -> None:
+    """v0.4.6 自动补页：把 loadOlderDetail 按触发方式聚合（只读，不改补页行为）。
+
+    明细按 t 去重（环会随后续样本重发）。每条明细挂在第一次带出它的样本上，
+    用那条样本的 DOM / 长帧 / 长任务 / 会话做并排上下文。
+    """
+    newest = rows[-1] if rows else {}
+    s = _settings_of(newest)
+    if "scrollDiagOn" not in s:
+        print(f"  {INFO} 本版本未记录补页明细（旧样本），自动补页汇总为 -")
+        return
+    entries = []
+    seen = set()
+    for r in rows:
+        val = r.get("loadOlderDetail")
+        if not isinstance(val, list) or not val:
+            continue
+        for d in val:
+            if not isinstance(d, dict):
+                continue
+            key = repr(d.get("t"))
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append((d, r))
+    if not entries:
+        if s.get("scrollDiagOn") is False:
+            print(f"  {INFO} 滚动诊断已关闭，无补页明细，自动补页汇总为 -")
+        else:
+            print(f"  {INFO} 本文件内没有补页明细，自动补页汇总为 -")
+        return
+
+    groups = {"scroll": [], "initial": [], "unknown": []}
+    for d, r in entries:
+        trig = str(d.get("trigger") or "unknown")
+        groups[trig if trig in groups else "unknown"].append((d, r))
+    names = {"scroll": "滚动触发", "initial": "初始", "unknown": "非滚动"}
+    print(f"  自动补页：本文件内去重后 {len(entries)} 次"
+          f"（明细环每次只留最近 10 条，密集时会丢记录，本段为下界）")
+    for k in ("scroll", "initial", "unknown"):
+        items = groups[k]
+        if not items:
+            print(f"    {names[k]}：-")
+            continue
+        ms = sorted(int(d["ms"]) for d, _ in items if num(d.get("ms")))
+        loaded = 0
+        failed = 0
+        for d, _ in items:
+            rb, ra = d.get("rowsBefore"), d.get("rowsAfter")
+            if num(rb) and num(ra):
+                loaded += max(0, int(ra - rb))
+            if d.get("ok") is False:
+                failed += 1
+        dom = [r["dom"] for _, r in items if num(r.get("dom"))]
+        laf = []
+        lt = []
+        for _, r in items:
+            lv = r.get("laf")
+            if isinstance(lv, dict) and num(lv.get("count")):
+                laf.append(int(lv["count"]))
+            if num(r.get("longTasks")):
+                lt.append(int(r["longTasks"]))
+        rows_after = sorted(int(d["rowsAfter"]) for d, _ in items if num(d.get("rowsAfter")))
+        rows_txt = ("-" if not rows_after else
+                    str(rows_after[0]) if len(rows_after) == 1 else
+                    f"{rows_after[0]}–{rows_after[-1]}")
+        sids = []
+        for _, r in items:
+            sid = str(r.get("sid") or "")[:8]
+            if sid and sid not in sids:
+                sids.append(sid)
+        sid_txt = " / ".join(sids[:3]) + (" 等" if len(sids) > 3 else "") if sids else "-"
+        line = (f"    {names[k]}：{len(items)} 次  加载 {loaded} 行  "
+                f"总耗时 {sum(ms)}ms  中位 {fmt(pct(ms, 0.5), 'ms')}  最长 {fmt(ms[-1] if ms else None, 'ms')}")
+        if failed:
+            line += f"  其中异常 {failed} 次"
+        line += (f"｜DOM 峰值 {fmt(max(dom) if dom else None)}"
+                 f"  长帧 {sum(laf)} 次  长任务 {sum(lt)} 次"
+                 f"  窗口行数 {rows_txt}  会话 {sid_txt}")
+        print(line)
+
+
+def print_storm_diag(rows: list[dict]) -> None:
+    """v0.4.6 节流窗口：各窗口档位的样本数与长帧数；风暴期命中与占用（只读）。"""
+    newest = rows[-1] if rows else {}
+    s = _settings_of(newest)
+    if "stormGuardOn" not in s:
+        print(f"  {INFO} 本版本未记录节流窗口（v0.4.6 前的旧样本）")
+        return
+    saw = any(isinstance(r.get("storm"), dict) for r in rows)
+    if not saw:
+        print(f"  {INFO} 节流窗口：「连续卡顿时放慢刷新」是实验项，默认关闭，"
+              f"本文件内没有开启过，分段统计为 -")
+        return
+    tiers = (120, 200, 250, 300, 400)
+    buckets: dict = {}
+    active_rows = []
+    hits = 0
+    on_now = 0
+    for r in rows:
+        fix = r.get("fix")
+        if isinstance(fix, dict) and fix.get("on") and fix.get("applied") and num(fix.get("eff")):
+            eff = int(fix["eff"])
+            tier = min(tiers, key=lambda x: (abs(x - eff), x))
+            slot = buckets.setdefault(tier, [0, []])
+            slot[0] += 1
+            lv = r.get("laf")
+            if isinstance(lv, dict) and num(lv.get("count")):
+                slot[1].append(int(lv["count"]))
+        st = r.get("storm")
+        if isinstance(st, dict):
+            if num(st.get("hits")) and int(st["hits"]) > hits:
+                hits = int(st["hits"])
+            if st.get("active") == 1:
+                active_rows.append(r)
+            on_now = 1 if st.get("on") == 1 else 0
+    label = "开启" if s.get("stormGuardOn") is True else "已关闭"
+    print(f"  节流窗口（实验「连续卡顿时放慢刷新」本文件内开启过，当前{label}）：")
+    for tier in sorted(buckets):
+        n, laf = buckets[tier]
+        avg = round(sum(laf) / len(laf), 1) if laf else None
+        extra = f"，平均长帧 {fmt(avg)} 次/样本" if laf else ""
+        print(f"    {tier}ms：{n} 条样本{extra}")
+    if active_rows:
+        secs = sum(r["dt"] for r in active_rows if num(r.get("dt")))
+        dom = [r["dom"] for r in active_rows if num(r.get("dom"))]
+        lo = sum(1 for r in active_rows
+                 if isinstance(r.get("loadOlderDetail"), list) and r["loadOlderDetail"])
+        print(f"    风暴期：进入 {hits} 次（单个包装周期内，关→开会清零）；"
+              f"占用约 {secs:.0f} 秒（{len(active_rows)} 条样本 × 采集间隔）"
+              f"｜DOM 中位 {fmt(pct(dom, 0.5) if dom else None)}"
+              f"  带补页明细的样本 {lo} 条")
+    else:
+        print(f"    风暴期：本文件内没有落在风暴期里的样本"
+              + (f"（记录到进入 {hits} 次）" if hits else ""))
+    if not buckets:
+        print(f"    {INFO} 本文件内没有节流已生效的样本，窗口档位为 -")
+    if s.get("stormGuardOn") is not True:
+        print(f"    {INFO} 以上是开启期间的历史统计；开关现已关闭，下一条通知起按原窗口处理")
+
+
+def _dom_growth_indices(rows: list[dict]) -> set:
+    """v0.4.6：可见会话的 DOM 比上一次采集增长了的样本下标（同窗口、同 sid）。
+
+    正在生成的一轮不走投影序号，只看 frames 会把输出中的时段标成空闲。
+    「上一次采集」指同一窗口的上一条样本，且那一条必须可见：中间隔了一条后台
+    样本时，增长可能发生在后台节流期间，不算「正在输出」的证据。
+    DOM 每个 session 桶 60 秒才采一次，所以这只是补充信号，不是完整的输出判定。
+    """
+    out = set()
+    prev_any: dict = {}      # win → 同窗口上一条样本的下标（不论可见与否）
+    prev_vis: dict = {}      # 可见样本下标 → {sid: dom}
+    for i, r in enumerate(rows):
+        win = r.get("win")
+        j = prev_any.get(win)
+        prev_any[win] = i
+        if r.get("hidden") or r.get("miss") or r.get("paused") or r.get("dead"):
+            continue
+        cur = None
+        sess = r.get("sessions")
+        if isinstance(sess, list):
+            for x in sess:
+                if isinstance(x, dict) and x.get("visible") and x.get("sid"):
+                    cur = x
+                    break
+        if cur is None:
+            continue
+        sid = str(cur.get("sid"))
+        dom = cur.get("dom")
+        if (num(dom) and j is not None and j in prev_vis
+                and num(prev_vis[j].get(sid)) and dom > prev_vis[j][sid]):
+            out.add(i)
+        if num(dom):
+            prev_vis[i] = {sid: dom}
+    return out
+
+
 def main() -> int:
     # 必须在任何 print 之前：中文 Windows 默认 GBK，符号会抛 UnicodeEncodeError
     try:
@@ -1303,34 +1832,40 @@ def main() -> int:
         pass
 
     data_dir = pi.DATA_DIR
-    files = sorted(data_dir.glob("observe-*.jsonl"))
-    if not files:
+    # v0.4.6：多代归档之后，今天的多数样本在 .1/.2… 里；按（日期, 代际）自然顺序
+    # 取最新文件，不足 20 条时并入上一代。字符串顺序会把 .10 排在 .2 前面。
+    rows, used, remaining = select_rows(data_dir)
+    if not used:
         print(f"[lagfix] 暂无观测数据（目录 {data_dir}）。")
         diagnose()
         print()
         print_logs()
         return 0
 
-    latest = files[-1]
-    rows = load_lines(latest)
     if not rows:
-        print(f"[lagfix] 最新数据文件 {latest.name} 无有效记录。")
+        print(f"[lagfix] 最新数据文件 {used[0]} 无有效记录。")
         diagnose()
         print()
         print_logs()
         return 0
 
-    print(f"[lagfix] 数据文件：{latest.name}（{len(rows)} 条采样）")
-    if len(files) > 1:
-        print(f"[lagfix] 另有 {len(files) - 1} 个更早的数据文件未纳入本报告")
+    label = (" + ".join(used) if len(used) <= 4
+             else f"{used[0]} … {used[-1]}（共 {len(used)} 个）")
+    print(f"[lagfix] 数据文件：{label}（{len(rows)} 条采样）")
+    if remaining:
+        print(f"[lagfix] 另有 {remaining} 个更早的数据文件未纳入本报告")
     print()
 
     # 只统计「活跃 + 可见 + 未丢锚点」的样本：后台窗口会被 Chromium 节流，
     # 混进来会把帧率算低；miss 样本是 observer 已经失效时的残值。
-    active = [r for r in rows
-              if num(r.get("frames")) and r["frames"] > 0
-              and not r.get("hidden") and not r.get("miss")]
+    # v0.4.6：可见会话的 DOM 比上一次采集增长也算活跃——正在生成的一轮不走投影序号。
+    growth = _dom_growth_indices(rows)
+    active = [r for i, r in enumerate(rows)
+              if i in growth
+              or (num(r.get("frames")) and r["frames"] > 0
+                  and not r.get("hidden") and not r.get("miss"))]
     all_active = [r for r in rows if num(r.get("frames")) and r["frames"] > 0]
+    frame_active = [r for r in active if num(r.get("frames")) and r["frames"] > 0]
     idle = [r for r in rows if not (num(r.get("frames")) and r["frames"] > 0)]
 
     # 帧率：优先用真实 dt；老数据没有 dt 才退回 5s 假设（并明示）
@@ -1361,9 +1896,11 @@ def main() -> int:
 
     sampled = sum(r.get("samples") or 0 for r in active)
     print("== 汇总 ==")
+    print_host_mask(rows)
     print(f"  活跃采样：{len(active)} 条（可见窗口）"
-          + (f"，另有 {len(all_active) - len(active)} 条后台窗口样本已排除"
-             if len(all_active) > len(active) else ""))
+          + (f"，其中 {len(growth)} 条按「可见会话 DOM 比上次增长」计入" if growth else "")
+          + (f"，另有 {len(all_active) - len(frame_active)} 条后台窗口样本已排除"
+             if len(all_active) > len(frame_active) else ""))
     if active:
         if dts:
             # 标称间隔以样本里的 settings.collectSec 为准（面板可调），
@@ -1425,6 +1962,12 @@ def main() -> int:
     print_laf_diag(rows)
     # v0.4.0：第三方定时器的长回调归因（默认关闭的实验）。
     print_timer_diag(rows)
+    # v0.4.6：长帧四类构成、画面跳动、左栏、自动补页、节流窗口（全部只读）。
+    print_laf_composition(rows)
+    print_jump_diag(rows)
+    print_nav_diag(rows)
+    print_loadolder_agg(rows)
+    print_storm_diag(rows)
 
     if rows:
         print(f"  静止占比：{len(idle) * 100 // len(rows)}%")
@@ -1506,6 +2049,7 @@ def main() -> int:
     print("  · 真实帧间隔 P95 > 50ms 或 单帧最长 > 200ms  → 用户能感知到卡")
     print("  · 长任务次数 > 0 → 主线程被单次阻塞，与卡顿直接相关")
     print("  · 投影提交率高但帧间隔正常 → 宿主在勤快重渲染，暂未卡死")
+    print("[lagfix] v0.4.6：宿主升到 4.0 / 4.1 之后，时间线消息层已经没有渐隐——「滚动时关闭消息层遮罩」在新宿主上会自己检查并停用（开关保留，说明文字写明「自动停用」）。归因更可信：长帧明细补上最贵脚本的函数名、触发类型，以及「样式布局之前 / 之后」两段时长；插件自己的回调单独计时（self），样本带宿主版本；整份日志里都认不出插件自己的帧时，报告会提示「源码地址未生效」。新增「画面跳动归因」（只读、默认开）：相邻两次滚动位移 ≥120px 且前 200ms 没有输入时记一次，分成跟随输出 / 紧跟补页 / 回到底部 / 其它，用来回答「卡的时候画面为什么跳」；同时只读左栏条目的顺序和滚动位置，不改滚动位置、不拦截按键、不读标题与项目名。报告新增「长帧构成」「画面跳动」「左栏」「自动补页」「节流窗口」，「是否在输出」补上「可见会话 DOM 在增长」。日志轮转不再覆盖旧归档（.1、.2…），同样的上限下留存从「每天的最后几小时」变成「最近约半天的连续数据」，更早的几天会先被清掉；想留更久把上限调到 100MB。新增实验「连续卡顿时放慢刷新」（默认关闭）：10 秒内 ≥6 帧 ≥100ms 长帧时，通知窗口至少 300ms，不跳过、不丢通知。不改任何现有缓解项的行为与默认值。")
     print("[lagfix] v0.4.5：新增「浏览器面板与回前台归因」（只读）——样本记录窗口是否有前台焦点、当前选中的浏览器标签页里是否有 guest，报告把稳定浏览器、回前台 3 秒、无焦点分开，并并列宿主帧与宿主 LoAF，避免把回前台/加载尖峰误判成浏览器常开，也不把宿主长帧冒充 guest 页面内部；不新增开关、不改任何行为。v0.4.4：新增「切换后大页补页 · 实验」（默认关闭）——真实会话切换后的 30 秒内，每次自动补历史从 60 行提到 120 行，减少来回次数；超过 3000 行或 30 秒后自动回到 60 行，不跳过、不合并、不改会话数据。切换记录新增实际补页行数，用于按每 1000 行归一化对比；报告新增该实验的生效/原样计数。v0.4.3：新增「切换会话归因」（只读、默认开）——每次切换记一条：切换后 2 秒的帧切片、30 秒内的长帧与补页次数，以及切换前后的 DOM/回合对比，用来回答「切换后卡了多久、之后补了多少历史」；不改切换行为。修复「大会话翻页降频」在 ZCode 3.18.2 上永不生效的触发判定（改为距最近一次时间线滚动 2 秒内才计时，首调与挂载 5 秒内一律放行以保护宿主的冷快照补拉），并增加全天累计计数；补页批量（O8b）退役，旧日志里的历史计数仍显示并标注已退役。默认开关与 v0.4.2 一致，仅新增只读的 switchDiagOn。v0.4.2：修正观测口径与包装器生命周期——帧统计按最近 30 秒窗口计算并区分「窗口最长 / 历史最长」；宿主运行期替换订阅或全量补拉实现时不再误覆盖，定时器归因失配时如实标记「计数不可用」；报告对关闭态、明细代际和异常时间戳做了一致性处理。没有新增缓解项，默认开关与 v0.4.1 一致。v0.4.1：角标「有新版本」红点移到设置齿轮右上角，像未读提醒一样贴在按钮角上，不占文字空间、不挡点击；显示条件与检查逻辑不变。v0.4.0：新增「第三方定时器归因 · 实验」（默认关闭）——只记录单次运行超过 50ms 的定时任务：耗时、原定间隔、回调名和调用点（只留文件名与行号），用来判断卡顿是否来自外部插件的定时刷新；不改定时器时机，不读任务参数或对话内容。补页批量改为自适应（v0.4.3 已退役）：已显示超过 3000 行时每页最多 120 行，连续快速上翻（间隔不到 600ms）自动回到 60 行，不跳过、不删除、不改消息顺序。v0.3.10：修复更新红点实际不可见。v0.3.9：设置面板保持滚动位置、打开时接管键盘焦点并在关闭后归还；修复宿主替换 subscribe 时被误覆盖的风险。v0.3.8：日志清理加固——只删白名单内的旧日志，校验真实日期、目录类型、普通文件非链接与 10 分钟最小年龄；宁可超预算也不误删。v0.3.7 起支持小红点与可选自动检查更新（默认关闭、24 小时内最多一次，只请求公开 GitHub Releases）。仍不读消息正文、不写 store；角标常驻，Ctrl+Alt+L 或 __lagfixSettings() 随时打开设置。")
     print()
     print_logs()

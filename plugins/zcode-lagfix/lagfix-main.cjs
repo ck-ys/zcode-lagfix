@@ -1,14 +1,21 @@
 #!/usr/bin/env node
 /**
- * zcode-lagfix 主进程加载器 v0.4.5（浏览器面板与回前台归因 + 切换回填大页实验 + 会话切换归因 + 翻页降频触发口径修复 + 补页批量退役 + 渲染通知节流 + 日志预算与清理加固 + 检查更新）。
+ * zcode-lagfix 主进程加载器 v0.4.6（宿主 4.x 适配与归因可信化 + 浏览器面板与回前台归因 + 切换回填大页实验 + 会话切换归因 + 翻页降频触发口径修复 + 渲染通知节流 + 日志预算与清理加固 + 检查更新）。
  *
  * 由 app.asar 入口尾部的 dynamic import 加载（CommonJS）。
  * 职责：
  *   1. 每个窗口 webContents dom-ready 时注入 lagfix-observe.js（先 new Function 语法预检）；
  *      同时接管注册监听之前就已存在的窗口（loader 晚于首窗加载时不漏注，P1-4）；
- *   2. 每 5s 收集各窗口观测数据，追加写 ~/.zcode/zcode-lagfix/observe-YYYYMMDD.jsonl；
+ *   2. 每 5s 收集各窗口观测数据，追加写 ~/.zcode/zcode-lagfix/observe-YYYYMMDD.jsonl，
+ *      超过 5MB 轮转为 .1、.2…（不覆盖已有归档）；
  *   3. 手动「检查更新」时请求一次 GitHub Releases（仅 https + api.github.com）；
  *   4. 连续 5 次异常永久自禁用。
+ *
+ * v0.4.6：
+ *   - 注入代码尾部拼一行 //# sourceURL=lagfix-observe.js，前置片段写宿主版本；
+ *     源码地址只改变堆栈文本和 DevTools 分组，不改变执行；
+ *   - 观测日志轮转改为「下一个还不存在的序号」，不再覆盖上一代归档；
+ *     预算清理与 14 天清理的代码不变，多代归档照旧按最旧先删。
  *
  * 安全约束：
  *   - 绝不 appendSwitch（不开 CDP/调试端口）；
@@ -35,6 +42,11 @@
   var MAIN_LOG_MAX = 1024 * 1024;   // 超过 1MB 轮转为 main.log.1，保留上一代
   var COLLECT_INTERVAL_MS = 5000;
   var LOG_ROTATE_BYTES = 5 * 1024 * 1024;
+  // v0.4.6：轮转归档的序号上限。排满后不再轮转，继续写当前文件。
+  var ROTATE_MAX_GEN = 999;
+  // v0.4.6：宿主版本，由 start() 读出后写进注入前置片段；读不到为 null。
+  var HOST_VERSION = null;
+  var rotateFullWarned = Object.create(null);
   // v0.3.8：预算删除只碰 10 分钟前的归档，避免和正在写入/刚轮转的文件抢。
   var LOG_MIN_DELETE_AGE_MS = 10 * 60 * 1000;
 
@@ -106,8 +118,13 @@
       var src = loadObserveSource();
       if (!src) { noteInject(wc, false, "observe-src-unavailable"); return; }
       // 面板要显示日志路径：主进程才知道 DATA_DIR，注入前把它写进 window。
-      var prelude = "window.__lagfixDataDir=" + JSON.stringify(DATA_DIR) + ";\n";
-      wc.executeJavaScript(prelude + src, false).then(function () {
+      // v0.4.6：同时写宿主版本（样本带 host）；读不到写 null，不影响注入。
+      var prelude = "window.__lagfixDataDir=" + JSON.stringify(DATA_DIR) + ";"
+        + "window.__lagfixHost=" + JSON.stringify(HOST_VERSION) + ";\n";
+      // v0.4.6：源码地址让插件自己的帧在堆栈和长帧明细里带上文件名，不再混在
+      // 「来源为空」里。只改变堆栈文本，不改变执行；观测器文件本身不改。
+      var code = prelude + src + "\n//# sourceURL=lagfix-observe.js\n";
+      wc.executeJavaScript(code, false).then(function () {
         noteInject(wc, true, "");
       }).catch(function (e) {
         // 注入失败不能静默：否则报告端会把「observer 没起来」误诊成「asar 未注入」
@@ -194,7 +211,17 @@
     var line = JSON.stringify({ win: winId, t: now, d: parsed }) + "\n";
     fs.promises.stat(file).then(function (st) {
       if (st.size > LOG_ROTATE_BYTES) {
-        return fs.promises.rename(file, file + ".1").catch(function (e) {
+        // v0.4.6：改名为下一个还不存在的序号（.1、.2…），不覆盖任何已有归档。
+        // 序号排到 .999 仍被占用时不再轮转，继续写当前文件，只写一条运行日志。
+        var dest = nextArchivePath(file);
+        if (!dest) {
+          if (!rotateFullWarned[file]) {
+            rotateFullWarned[file] = true;
+            log("日志归档序号已排满，不再轮转（继续写当前文件）：" + path.basename(file));
+          }
+          return null;
+        }
+        return fs.promises.rename(file, dest).catch(function (e) {
           log("日志轮转失败（继续写当前文件）：", e && e.message);
         });
       }
@@ -204,6 +231,20 @@
       log("日志落盘失败：", e && e.message);
     });
     return parsed;
+  }
+
+  // v0.4.6：轮转目标 = 文件名 + 下一个还不存在的序号。用 lstat 判断存在：
+  // 符号链接（含悬空链接）、目录都算「已占用」；只有明确的 ENOENT 才算空闲，
+  // 其它错误（权限等）一律按占用处理——宁可轮转不了，也不去覆盖。
+  // 排满返回 null。只有本进程写这些文件，判断与改名之间没有并发写入方。
+  function nextArchivePath(file) {
+    for (var i = 1; i <= ROTATE_MAX_GEN; i++) {
+      var cand = file + "." + i;
+      var taken = true;
+      try { fs.lstatSync(cand); } catch (e) { taken = !(e && e.code === "ENOENT"); }
+      if (!taken) return cand;
+    }
+    return null;
   }
 
   function safeParse(text) {
@@ -429,6 +470,8 @@
     try { electron = require("electron"); } catch (e) { log("无法加载 electron，退出：", e && e.message); return; }
     var app = electron.app;
     if (!app) { log("非主进程上下文，退出"); return; }
+    // v0.4.6：宿主版本只读一次；读不到为 null，样本 host 为 null，不影响注入。
+    HOST_VERSION = readHostVersion(app);
 
     // 启动时不按默认 50MB 扫：此时还没收到 renderer 的 logMaxMB（存在 localStorage），
     // settings.json 也可能落后一个采集周期。日志只由样本增长，等首个样本到了再按
@@ -464,7 +507,16 @@
     // 设置面板可能在用户拖动前后多次改采集间隔：重建定时器即可
     ELECTRON = electron;
 
-    log("v0.4.5 加载器已启动（浏览器面板与回前台归因 + 切换回填大页实验 + 会话切换归因 + 翻页降频触发口径修复 + 补页批量退役；观测 + 渲染节流 + 大历史保护 + 侧栏/回前台保护 + 卡顿归因 + 定时器归因 + 自动检查更新/红点 + 日志预算与清理加固 + 设置面板滚动/焦点；__lagfixOff 一键还原）");
+    log("v0.4.6 加载器已启动（宿主 " + (HOST_VERSION || "未知") + "；宿主 4.x 适配与归因可信化 + 浏览器面板与回前台归因 + 切换回填大页实验 + 会话切换归因 + 翻页降频触发口径修复；观测 + 渲染节流 + 大历史保护 + 侧栏/回前台保护 + 卡顿归因 + 定时器归因 + 自动检查更新/红点 + 日志预算与清理加固 + 设置面板滚动/焦点；__lagfixOff 一键还原）");
+  }
+
+  // v0.4.6：读应用版本（宿主 package.json 的 version）。任何异常都回落 null。
+  function readHostVersion(app) {
+    try {
+      if (!app || typeof app.getVersion !== "function") return null;
+      var v = app.getVersion();
+      return typeof v === "string" && v ? v.slice(0, 32) : null;
+    } catch (e) { return null; }
   }
 
   var ELECTRON = null;
